@@ -35,6 +35,8 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +56,11 @@ _DEFAULT_SWEEP_LIMIT = 48
 _MAX_RECEIPT_BUNDLES = 50
 _MAX_PROSPECTORS = 64
 _ELF_TIMEOUT_S = 2.0
+_DEFAULT_THREATFEED_URL = "http://127.0.0.1:8240/agents/microsec-soc-sweep/patches/signed"
+_DEFAULT_THREATFEED_SEALED_DIR = "/var/lib/aither-threat-feed/microsec-patches/latest"
+_DEFAULT_PROSPECTOR_REFRESH_S = 900.0
+_prospector_refresh_lock = threading.Lock()
+_last_prospector_refresh_mono: float = 0.0
 
 PROSPECTOR_PROFILES = {"full_spectrum", "infra_compute", "threat_recon", "energy_grid"}
 
@@ -1256,17 +1263,67 @@ def triage_single_payload(
     }
 
 
+def _normalize_threatfeed_active_rules(rules_doc: dict[str, Any]) -> dict[str, Any]:
+    """Normalize AitherThreatFeed (:8240) active_rules.json into ShadowBroker tier2_patches format."""
+    raw_rules = rules_doc.get("rules") if isinstance(rules_doc.get("rules"), list) else []
+    patches: list[dict[str, Any]] = []
+    models: list[str] = []
+    for r in raw_rules:
+        if not isinstance(r, dict):
+            continue
+        adv_id = str(r.get("advisory_id") or r.get("rule_id") or "AITH-ADV")
+        vector = str(r.get("vector") or "unknown")
+        engine = str(r.get("engine") or "AitherGuard")
+        model = str(r.get("model") or "aitherzeal-soc")
+        if model and model not in models:
+            models.append(model)
+        rule_id = str(r.get("rule_id") or adv_id)
+        title = str(r.get("title") or f"{engine}: {rule_id} ({vector.replace('_', ' ')})")
+        lp = r.get("live_exploit_proof") if isinstance(r.get("live_exploit_proof"), dict) else {}
+        if r.get("rule_sha256") and "rule_sha256" not in lp:
+            lp = {**lp, "rule_sha256": r["rule_sha256"]}
+        patches.append({
+            "advisory_id": adv_id,
+            "agent_did": str(r.get("agent_did") or f"did:aither:microsec:soc:{r.get('sweep_id') or 'latest'}"),
+            "title": title,
+            "vector": vector,
+            "model": model,
+            "engine": engine,
+            "rule_id": rule_id,
+            "elapsed_s": r.get("elapsed_s"),
+            "ttft_ms": r.get("ttft_ms"),
+            "single_tps": r.get("single_tps"),
+            "verified": bool(r.get("verified", True)),
+            "created_utc": r.get("created_utc"),
+            "sweep_id": r.get("sweep_id"),
+            "live_exploit_proof": lp,
+        })
+    verified_count = sum(1 for p in patches if p.get("verified"))
+    return {
+        "bundle_id": rules_doc.get("bundle_id"),
+        "created_utc": rules_doc.get("created_utc"),
+        "model": models[0] if models else "aitherzeal-soc",
+        "engine": "AitherThreatFeed (:8240) Autonomous SOC",
+        "cost_usd": 0.0,
+        "verification_mode": "live_red_patch_green",
+        "patches_attempted": len(patches),
+        "patches_verified": verified_count,
+        "patches": patches,
+    }
+
+
 def ingest_signed_receipts(
     *,
     awseal: dict[str, Any],
     tier2_patches: dict[str, Any] | None = None,
     tier2_patches_raw: str | None = None,
+    files_raw: dict[str, str] | None = None,
     source: str = "external",
     source_url: str = "",
     expected_public_key: str | None = None,
     sync_pins: bool = True,
 ) -> dict[str, Any]:
-    """Verify Ed25519 awseal receipt bundle (+ optional Tier-2 patches) and project onto globe."""
+    """Verify Ed25519 awseal receipt bundle (+ optional raw sealed files / Tier-2 patches) and project onto globe."""
     _ensure_loaded()
     raw_files: dict[str, bytes] = {}
     parsed_patches = tier2_patches
@@ -1278,6 +1335,19 @@ def ingest_signed_receipts(
             parsed_patches = json.loads(tier2_patches_raw)
         except ValueError as exc:
             raise ValueError(f"tier2_patches_raw is not valid JSON: {exc}") from exc
+
+    if isinstance(files_raw, dict):
+        for fname, content in files_raw.items():
+            if not isinstance(fname, str) or not isinstance(content, str):
+                raise ValueError("files_raw must map string filenames to UTF-8 string contents")
+            raw_files[fname] = content.encode("utf-8")
+        if parsed_patches is None and "active_rules.json" in files_raw:
+            try:
+                parsed_active = json.loads(files_raw["active_rules.json"])
+                if isinstance(parsed_active, dict):
+                    parsed_patches = _normalize_threatfeed_active_rules(parsed_active)
+            except ValueError as exc:
+                raise ValueError(f"files_raw['active_rules.json'] is not valid JSON: {exc}") from exc
 
     verification = verify_awseal_document(
         awseal,
@@ -1321,13 +1391,22 @@ def ingest_signed_receipts(
         "tier2_patches": parsed_patches,
     }
 
+    source_norm = str(source or "external")[:80]
     with _state_lock:
-        # Deduplicate by (subject, tree_digest)
+        # Deduplicate by (subject, tree_digest). For periodic ThreatFeed SOC bundles,
+        # keep only the latest bundle from source="aither-threat-feed" so 3h refreshes
+        # stay fresh without crowding out Swarm10K or other receipt sources.
         _ingested_receipts[:] = [
             r for r in _ingested_receipts
             if not (
-                str((r.get("awseal") or {}).get("subject") or "") == subject
-                and str((r.get("awseal") or {}).get("tree_digest") or "") == tree_digest
+                (
+                    str((r.get("awseal") or {}).get("subject") or "") == subject
+                    and str((r.get("awseal") or {}).get("tree_digest") or "") == tree_digest
+                )
+                or (
+                    source_norm == "aither-threat-feed"
+                    and str(r.get("source") or "") == "aither-threat-feed"
+                )
             )
         ]
         _ingested_receipts.insert(0, bundle_entry)
@@ -1348,6 +1427,134 @@ def ingest_signed_receipts(
         "ok": True,
         "bundle": bundle_entry,
         "pin_sync": pin_sync,
+    }
+
+
+def sync_threatfeed_signed_receipts(
+    *,
+    threatfeed_url: str | None = None,
+    sealed_dir: str | Path | None = None,
+    expected_public_key: str | None = None,
+    sync_pins: bool = True,
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Pull & fail-closed Ed25519-verify the latest AitherThreatFeed (:8240) signed SOC bundle.
+
+    Tries HTTP first (when reachable on loopback/internal mesh), then falls back to
+    the read-only mounted sealed bundle directory (e.g. /var/lib/aither-threat-feed/microsec-patches/latest).
+    Every file listed in awseal['files'] is verified byte-for-byte before ingestion.
+    """
+    _ensure_loaded()
+    url = str(
+        threatfeed_url
+        if threatfeed_url is not None
+        else os.environ.get("AWZEAL_THREATFEED_URL", _DEFAULT_THREATFEED_URL)
+        or ""
+    ).strip()
+    sdir_raw = str(
+        sealed_dir
+        if sealed_dir is not None
+        else os.environ.get("AWZEAL_THREATFEED_SEALED_DIR", _DEFAULT_THREATFEED_SEALED_DIR)
+        or ""
+    ).strip()
+    pinned_key = (
+        str(expected_public_key).strip()
+        if expected_public_key is not None
+        else str(os.environ.get("AWZEAL_THREATFEED_PUBKEY", "") or "").strip() or None
+    )
+
+    awseal_doc: dict[str, Any] | None = None
+    files_raw: dict[str, str] = {}
+    origin_kind = ""
+    origin_ref = ""
+
+    # 1. Try HTTP endpoint when configured (short bounded timeout)
+    if url:
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "shadowbroker-microsec-bridge/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(payload, dict) and isinstance(payload.get("awseal"), dict):
+                        awseal_doc = payload["awseal"]
+                        fr = payload.get("files_raw")
+                        if isinstance(fr, dict):
+                            files_raw = {str(k): str(v) for k, v in fr.items()}
+                        origin_kind = "http"
+                        origin_ref = url
+        except Exception as exc:
+            logger.debug("ThreatFeed HTTP bridge %s unavailable (%s); checking sealed dir", url, exc)
+
+    # 2. Read-only sealed directory fallback (for containerized ShadowBroker when :8240 is loopback-only)
+    if awseal_doc is None and sdir_raw:
+        sdir = Path(sdir_raw)
+        seal_file = sdir / "awseal.json"
+        if seal_file.is_file():
+            awseal_doc = json.loads(seal_file.read_text(encoding="utf-8"))
+            if not isinstance(awseal_doc, dict) or not isinstance(awseal_doc.get("files"), dict):
+                raise ValueError("ThreatFeed sealed dir awseal.json is missing valid 'files' map")
+            for rel_name in awseal_doc["files"].keys():
+                target = (sdir / rel_name).resolve()
+                if sdir.resolve() not in target.parents and target != sdir.resolve():
+                    raise ValueError(f"Unsafe path in ThreatFeed awseal.json: {rel_name!r}")
+                if not target.is_file():
+                    raise ValueError(f"ThreatFeed sealed file missing: {rel_name!r}")
+                files_raw[str(rel_name)] = target.read_text(encoding="utf-8")
+            origin_kind = "sealed_dir"
+            origin_ref = str(sdir)
+
+    if awseal_doc is None:
+        return {
+            "ok": False,
+            "synced": False,
+            "reason": "threatfeed_unreachable_and_no_sealed_dir",
+        }
+
+    # Always fail-closed verify before checking idempotent skip
+    raw_bytes_map = {k: v.encode("utf-8") for k, v in files_raw.items()}
+    ver = verify_awseal_document(
+        awseal_doc,
+        expected_public_key=pinned_key,
+        raw_files=raw_bytes_map or None,
+    )
+    if not ver["ok"]:
+        raise ValueError("ThreatFeed awseal verification failed: " + "; ".join(ver["errors"]))
+
+    subj = str(awseal_doc.get("subject") or "")
+    td = str(awseal_doc.get("tree_digest") or "")
+    _, existing_receipts, _ = _snapshot_state_nonblocking()
+    for r in existing_receipts:
+        ra = r.get("awseal") or {}
+        if str(ra.get("subject") or "") == subj and str(ra.get("tree_digest") or "") == td:
+            return {
+                "ok": True,
+                "synced": True,
+                "skipped_unchanged": True,
+                "transport": origin_kind,
+                "bundle_id": r.get("bundle_id"),
+                "subject": subj,
+                "tree_digest": td,
+            }
+
+    res = ingest_signed_receipts(
+        awseal=awseal_doc,
+        files_raw=files_raw,
+        source="aither-threat-feed",
+        source_url="https://shadowbroker.aitherium.com/api/microsec/receipts",
+        expected_public_key=pinned_key,
+        sync_pins=sync_pins,
+    )
+    return {
+        "ok": True,
+        "synced": True,
+        "skipped_unchanged": False,
+        "transport": origin_kind,
+        "origin_ref": origin_ref,
+        "bundle_id": res["bundle"]["bundle_id"],
+        "subject": subj,
+        "tree_digest": td,
+        "patches_verified": (res["bundle"].get("tier2_summary") or {}).get("patches_verified", 0),
+        "pin_sync": res["pin_sync"],
     }
 
 
@@ -1853,6 +2060,95 @@ def deploy_prospector_batch(
     }
 
 
+def refresh_deployed_prospectors(
+    *,
+    max_wall_s: float | None = 20.0,
+    sync_pins: bool = True,
+) -> dict[str, Any]:
+    """Bounded non-blocking refresh of all active Prospector zones against live world-state."""
+    global _last_prospector_refresh_mono
+    _ensure_loaded()
+    if not _prospector_refresh_lock.acquire(blocking=False):
+        return {"ok": True, "skipped_busy": True, "refreshed": 0}
+    try:
+        _, _, current_deps = _snapshot_state_nonblocking()
+        if not current_deps:
+            return {"ok": True, "refreshed": 0, "total_zones": 0, "wall_ms": 0.0}
+
+        # Refresh oldest-first so even a partial wall-capped tick advances stalest corridors
+        ordered = sorted(
+            current_deps,
+            key=lambda d: str(d.get("refreshed_at_utc") or d.get("deployed_at_utc") or ""),
+        )
+        t0 = time.perf_counter()
+        refreshed_ids: list[str] = []
+        for idx, dep in enumerate(ordered):
+            if max_wall_s is not None and idx > 0 and (time.perf_counter() - t0) >= max_wall_s:
+                logger.warning(
+                    "Prospector refresh hit %.1fs wall budget after %d/%d corridors",
+                    max_wall_s,
+                    len(refreshed_ids),
+                    len(ordered),
+                )
+                break
+            try:
+                res = deploy_prospector(
+                    name=str(dep.get("name") or "Zone"),
+                    lat=float(dep["lat"]),
+                    lng=float(dep["lng"]),
+                    radius_km=float(dep.get("radius_km") or 150.0),
+                    mission_profile=str(dep.get("mission_profile") or "full_spectrum"),
+                    max_sub_agents=int(dep.get("max_sub_agents") or 6),
+                    sync_pins=False,
+                )
+                refreshed_ids.append(res["deployment"]["deployment_id"])
+            except Exception as exc:
+                logger.warning("Prospector refresh failed for %s (non-fatal): %s", dep.get("name"), exc)
+
+        pin_sync: dict[str, Any] = {"synced": False, "pin_count": 0, "layer_id": None}
+        if sync_pins and refreshed_ids:
+            sweep_snap, receipts_snap, prospectors_snap = _snapshot_state_nonblocking()
+            with _persist_lock:
+                pin_sync = _sync_pins_locked(sweep_snap, receipts_snap, prospectors_snap)
+
+        _last_prospector_refresh_mono = time.monotonic()
+        return {
+            "ok": True,
+            "refreshed": len(refreshed_ids),
+            "total_zones": len(ordered),
+            "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "deployment_ids": refreshed_ids,
+            "pin_sync": pin_sync,
+        }
+    finally:
+        _prospector_refresh_lock.release()
+
+
+def _prospectors_need_refresh(refresh_interval_s: float) -> bool:
+    if refresh_interval_s <= 0:
+        return False
+    _, _, deps = _snapshot_state_nonblocking()
+    if not deps:
+        return False
+    now_mono = time.monotonic()
+    if _last_prospector_refresh_mono > 0 and (now_mono - _last_prospector_refresh_mono) < refresh_interval_s:
+        return False
+    now_dt = datetime.now(timezone.utc)
+    for d in deps:
+        ts = str(d.get("refreshed_at_utc") or d.get("deployed_at_utc") or "")
+        if not ts:
+            return True
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if (now_dt - dt).total_seconds() >= refresh_interval_s:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
 def get_prospector_deployments() -> dict[str, Any]:
     _ensure_loaded()
     _, _, deps = _snapshot_state_nonblocking()
@@ -2278,6 +2574,10 @@ def start_microsec_background_sweeper() -> None:
         if startup_delay > 0 and _sweeper_stop.wait(startup_delay):
             return
         max_wall_s = float(os.environ.get("AWZEAL_MICROSEC_BG_MAX_WALL_S", "25") or 25.0)
+        prospector_refresh_s = float(
+            os.environ.get("AWZEAL_MICROSEC_PROSPECTOR_REFRESH_S", str(_DEFAULT_PROSPECTOR_REFRESH_S)) or 0
+        )
+        prospector_wall_s = float(os.environ.get("AWZEAL_MICROSEC_PROSPECTOR_MAX_WALL_S", "20") or 20.0)
         while not _sweeper_stop.is_set():
             if _sweep_run_lock.acquire(blocking=False):
                 try:
@@ -2299,6 +2599,34 @@ def start_microsec_background_sweeper() -> None:
                     logger.warning("Background awzeal_microsec sweep failed (non-fatal): %s", exc)
                 finally:
                     _sweep_run_lock.release()
+
+            # Periodically bridge verified Ed25519-sealed AitherThreatFeed (:8240) SOC receipts
+            try:
+                tf_res = sync_threatfeed_signed_receipts(sync_pins=True)
+                if tf_res.get("synced") and not tf_res.get("skipped_unchanged"):
+                    logger.info(
+                        "awzeal_microsec threatfeed bridge ingested bundle=%s transport=%s patches=%s",
+                        tf_res.get("bundle_id"),
+                        tf_res.get("transport"),
+                        tf_res.get("patches_verified"),
+                    )
+            except Exception as exc:
+                logger.warning("Background ThreatFeed signed-receipt sync failed (non-fatal): %s", exc)
+
+            # Periodically refresh active Prospector corridors against live OSINT/infra world-state
+            try:
+                if resolve_microsec_binary() is not None and _prospectors_need_refresh(prospector_refresh_s):
+                    pr_res = refresh_deployed_prospectors(max_wall_s=prospector_wall_s, sync_pins=True)
+                    if pr_res.get("refreshed", 0) > 0:
+                        logger.info(
+                            "awzeal_microsec prospectors refreshed=%d/%d wall=%.1fms",
+                            pr_res["refreshed"],
+                            pr_res["total_zones"],
+                            pr_res["wall_ms"],
+                        )
+            except Exception as exc:
+                logger.warning("Background Prospector refresh failed (non-fatal): %s", exc)
+
             if _sweeper_stop.wait(interval_s):
                 break
 

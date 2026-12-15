@@ -122,6 +122,8 @@ export interface MicrosecPatchItem {
   agent_did: string;
   title: string;
   vector: string;
+  model?: string;
+  engine?: string;
   elapsed_s?: number;
   single_tps?: number;
   verified?: boolean;
@@ -371,9 +373,20 @@ export function useMicrosecSwarm(active: boolean): MicrosecSwarmState {
       }
       if (rRes.ok) {
         const rd = await rRes.json();
-        const first = Array.isArray(rd?.bundles) ? rd.bundles[0] : null;
-        const pList = first?.tier2_patches?.patches;
-        if (Array.isArray(pList)) setPatches(pList);
+        const bundles = Array.isArray(rd?.bundles) ? rd.bundles : [];
+        const seenAdv = new Set<string>();
+        const mergedPatches: MicrosecPatchItem[] = [];
+        for (const b of bundles) {
+          const pList = b?.tier2_patches?.patches;
+          if (!Array.isArray(pList)) continue;
+          for (const item of pList as MicrosecPatchItem[]) {
+            const key = String(item?.advisory_id || '');
+            if (!key || seenAdv.has(key)) continue;
+            seenAdv.add(key);
+            mergedPatches.push(item);
+          }
+        }
+        setPatches(mergedPatches);
       }
       setLastUpdatedMs(Date.now());
     } catch {
@@ -1295,7 +1308,7 @@ export function MicrosecSwarmHud({
               <div className="text-[8px] text-slate-400">CRIT ALERTS</div>
             </div>
             <div>
-              <div className="text-[12px] font-bold text-emerald-400">{patchesVerified}/3</div>
+              <div className="text-[12px] font-bold text-emerald-400">{patchesVerified} ✓</div>
               <div className="text-[8px] text-slate-400">RED→GREEN</div>
             </div>
           </div>
@@ -1498,7 +1511,9 @@ export function MicrosecSwarmHud({
                         PATCHED GREEN ✓ · {p.advisory_id}
                       </span>
                       <span className="text-[9px] text-cyan-300">
-                        {p.elapsed_s}s @ {p.single_tps} tok/s ($0.00)
+                        {p.elapsed_s != null && p.single_tps != null
+                          ? `${p.elapsed_s}s @ ${p.single_tps} tok/s ($0.00)`
+                          : `${p.model || 'awzeal-soc'} ($0.00)`}
                       </span>
                     </div>
                     <div className="mt-0.5 text-[10px] text-slate-100">{p.title}</div>
@@ -1517,30 +1532,54 @@ export function MicrosecSwarmHud({
             </div>
           )}
 
-          <div className="flex items-center justify-between border-t border-white/[0.08] bg-[#0C0E13] px-3 py-1.5 text-[9px] font-mono">
+          <div className="grid grid-cols-3 gap-x-2 gap-y-1 border-t border-white/[0.08] bg-[#0C0E13] px-3 py-1.5 text-[9px] font-mono">
             <a
               href="https://swarm10k.agentvs.ai/"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 text-cyan-400 hover:text-cyan-200"
+              className="inline-flex items-center gap-1 text-cyan-400 hover:text-cyan-200 truncate"
             >
-              Swarm10K Auditor <ExternalLink size={9} />
+              Swarm10K <ExternalLink size={9} className="shrink-0" />
             </a>
             <a
               href="https://blog.aitherium.com/blog/from-11068-zero-libc-agents-to-autonomous-soc-and-shadowbroker"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-100"
+              className="inline-flex items-center justify-center gap-1 text-amber-300 hover:text-amber-100 truncate"
             >
-              Intel Blog <ExternalLink size={9} />
+              Intel Blog <ExternalLink size={9} className="shrink-0" />
+            </a>
+            <a
+              href="https://huggingface.co/Aitherium/awzeal-microsec"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center justify-end gap-1 text-violet-300 hover:text-violet-100 truncate"
+            >
+              HF Runtime <ExternalLink size={9} className="shrink-0" />
+            </a>
+            <a
+              href="https://huggingface.co/datasets/Aitherium/awzeal-microsec-11068-receipts"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-100 truncate"
+            >
+              HF Receipts <ExternalLink size={9} className="shrink-0" />
+            </a>
+            <a
+              href="https://www.openaw.org/nixmas"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center justify-center gap-1 text-rose-300 hover:text-rose-100 truncate"
+            >
+              NixMAS <ExternalLink size={9} className="shrink-0" />
             </a>
             <a
               href="https://live.agentvs.ai/?stage=swarm"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-200"
+              className="inline-flex items-center justify-end gap-1 text-emerald-400 hover:text-emerald-200 truncate"
             >
-              Live Stage <ExternalLink size={9} />
+              Live Stage <ExternalLink size={9} className="shrink-0" />
             </a>
           </div>
         </div>

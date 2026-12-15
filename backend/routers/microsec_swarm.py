@@ -44,7 +44,9 @@ from services.microsec_swarm import (
     ingest_signed_receipts,
     is_state_loaded,
     recall_prospector,
+    refresh_deployed_prospectors,
     run_live_osint_sweep,
+    sync_threatfeed_signed_receipts,
     triage_single_payload,
 )
 
@@ -102,6 +104,10 @@ class MicrosecIngestReceiptsRequest(BaseModel):
     tier2_patches_raw: str | None = Field(
         default=None,
         description="Optional exact raw JSON text of spark_tier2_patches.json for end-to-end SHA-256 content verification",
+    )
+    files_raw: dict[str, str] | None = Field(
+        default=None,
+        description="Optional map of sealed filename -> exact raw UTF-8 text for full multi-file SHA-256 content verification",
     )
     source: str = Field(default="swarm10k", max_length=80)
     source_url: str = Field(default="https://swarm10k.agentvs.ai/", max_length=300)
@@ -241,6 +247,7 @@ async def microsec_ingest_receipts(
             awseal=body.awseal,
             tier2_patches=body.tier2_patches,
             tier2_patches_raw=body.tier2_patches_raw,
+            files_raw=body.files_raw,
             source=body.source,
             source_url=body.source_url,
             expected_public_key=body.expected_public_key,
@@ -337,3 +344,20 @@ async def microsec_recall_prospector(request: Request, deployment_id: str) -> di
     if not res["ok"]:
         raise HTTPException(status_code=404, detail=f"Prospector deployment {deployment_id!r} not found")
     return res
+
+
+@router.post("/prospectors/refresh", dependencies=[Depends(require_local_operator)])
+@limiter.limit("12/minute")
+async def microsec_refresh_prospectors(request: Request) -> dict[str, Any]:
+    """Bounded non-blocking live refresh of all deployed Prospector corridors."""
+    return await asyncio.to_thread(refresh_deployed_prospectors, max_wall_s=20.0, sync_pins=True)
+
+
+@router.post("/sync-threatfeed", dependencies=[Depends(require_local_operator)])
+@limiter.limit("20/minute")
+async def microsec_sync_threatfeed(request: Request) -> dict[str, Any]:
+    """Pull & fail-closed Ed25519-verify the latest AitherThreatFeed (:8240) signed SOC bundle."""
+    try:
+        return await asyncio.to_thread(sync_threatfeed_signed_receipts, sync_pins=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

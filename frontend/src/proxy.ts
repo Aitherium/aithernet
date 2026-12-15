@@ -201,9 +201,12 @@ export function proxy(request: NextRequest) {
     );
   }
 
-  // API requests only need the security boundary above. CSP applies to page
-  // responses, not JSON/API traffic.
-  if (request.nextUrl.pathname.startsWith('/api/')) {
+  // API and crawler metadata routes do not need HTML CSP headers or no-store overrides.
+  if (
+    request.nextUrl.pathname.startsWith('/api/') ||
+    request.nextUrl.pathname === '/sitemap.xml' ||
+    request.nextUrl.pathname === '/robots.txt'
+  ) {
     return NextResponse.next();
   }
 

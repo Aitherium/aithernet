@@ -14,8 +14,12 @@ const jetBrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'WORLDVIEW // ORBITAL TRACKING',
-  description: 'Advanced Geopolitical Risk Dashboard',
+  title: 'SHADOWBROKER // GLOBAL OSINT & ZERO-LIBC MICROSEC SWARM',
+  description:
+    'Live global OSINT threat board powered by 14.8 KB zero-libc awzeal_microsec Prospector agents and Ed25519 awseal receipts.',
+  alternates: {
+    canonical: 'https://shadowbroker.aitherium.com/',
+  },
 };
 
 // The dashboard is a live local runtime, not a static landing page. If Next
@@ -40,6 +44,20 @@ export default function RootLayout({
             <MotionRoot>
               <DesktopBridgeBootstrap />
               {children}
+              <nav aria-label="Aitherium MicroSec Ecosystem" className="sr-only">
+                <a href="https://swarm10k.agentvs.ai/">Swarm10K Public Cryptographic Auditor</a>
+                <a href="https://blog.aitherium.com/blog/from-11068-zero-libc-agents-to-autonomous-soc-and-shadowbroker">
+                  From 11,068 Zero-Libc Agents to Autonomous SOC and ShadowBroker
+                </a>
+                <a href="https://huggingface.co/Aitherium/awzeal-microsec">
+                  Hugging Face: Aitherium/awzeal-microsec Zero-Libc Runtime
+                </a>
+                <a href="https://huggingface.co/datasets/Aitherium/awzeal-microsec-11068-receipts">
+                  Hugging Face Dataset: Aitherium/awzeal-microsec-11068-receipts
+                </a>
+                <a href="https://www.openaw.org/nixmas">25 Days of NixMAS on openAW</a>
+                <a href="https://live.agentvs.ai/?stage=swarm">Aither Live 3D Stage — Global Swarm View</a>
+              </nav>
             </MotionRoot>
           </ThemeProvider>
         </I18nProvider>

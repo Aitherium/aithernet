@@ -396,3 +396,116 @@ def test_nonblocking_reads_binary_cache_and_wall_budget(isolated_env: Path, monk
         assert microsec_swarm.get_ingested_receipts()["ok"] is True
         assert microsec_swarm.get_prospector_deployments()["ok"] is True
         assert microsec_swarm.build_microsec_geojson()["type"] == "FeatureCollection"
+
+
+def test_threatfeed_signed_bridge_and_tamper_rejection(isolated_env: Path):
+    # First seed a Swarm10K receipt bundle so we verify count >= 2 alongside ThreatFeed SOC bundle
+    swarm_doc, _ = _make_signed_awseal({"summary.json": b'{"ok":true}'}, subject="awzeal-microsec-11068-swarm")
+    microsec_swarm.ingest_signed_receipts(awseal=swarm_doc, source="swarm10k-agentvs-ai", sync_pins=False)
+
+    # Build a realistic signed :8240 ThreatFeed bundle directory
+    sdir = isolated_env / "threatfeed_latest"
+    sdir.mkdir(parents=True, exist_ok=True)
+    active_rules_obj = {
+        "bundle_id": "mpb-20261215T110000Z-test1234",
+        "created_utc": "2026-12-15T11:00:00Z",
+        "rules": [
+            {
+                "advisory_id": "AITH-ADV-2026-0017",
+                "rule_id": "AIT-2026-0017-ENVEXFIL",
+                "engine": "AitherGuard",
+                "vector": "credential_exfil",
+                "model": "qwen4-35b-q4-dgx",
+                "verified": True,
+                "rule_sha256": "a" * 64,
+                "live_exploit_proof": {
+                    "before_patch_exploit": {"http": 200},
+                    "after_patch_exploit": {"http": 403},
+                    "after_patch_rotated_ip_exploit": {"http": 403},
+                    "after_patch_benign": {"http": 200},
+                },
+            }
+        ],
+    }
+    raw_active = json.dumps(active_rules_obj, sort_keys=True)
+    raw_manifest = json.dumps({"bundle_id": active_rules_obj["bundle_id"], "rules_count": 1})
+    seal_doc, pub_hex = _make_signed_awseal(
+        {
+            "active_rules.json": raw_active.encode("utf-8"),
+            "manifest.json": raw_manifest.encode("utf-8"),
+        },
+        subject=f"aither-microsec-patch-bundle:{active_rules_obj['bundle_id']}",
+    )
+    (sdir / "active_rules.json").write_text(raw_active, encoding="utf-8")
+    (sdir / "manifest.json").write_text(raw_manifest, encoding="utf-8")
+    (sdir / "awseal.json").write_text(json.dumps(seal_doc), encoding="utf-8")
+
+    # 1. Clean sync succeeds via sealed_dir fallback when HTTP is disabled
+    r1 = microsec_swarm.sync_threatfeed_signed_receipts(
+        threatfeed_url="",
+        sealed_dir=sdir,
+        expected_public_key=pub_hex,
+        sync_pins=False,
+    )
+    assert r1["ok"] is True and r1["synced"] is True and r1["skipped_unchanged"] is False
+    assert r1["patches_verified"] == 1
+    assert microsec_swarm.get_ingested_receipts()["count"] == 2
+
+    # 2. Idempotent second sync skips redundant write
+    r2 = microsec_swarm.sync_threatfeed_signed_receipts(
+        threatfeed_url="",
+        sealed_dir=sdir,
+        expected_public_key=pub_hex,
+        sync_pins=False,
+    )
+    assert r2["ok"] is True and r2["skipped_unchanged"] is True
+
+    # 3. 1-byte tamper in active_rules.json fails closed via both bridge AND HTTP /ingest-receipts (400)
+    (sdir / "active_rules.json").write_text(raw_active + " ", encoding="utf-8")
+    try:
+        microsec_swarm.sync_threatfeed_signed_receipts(
+            threatfeed_url="",
+            sealed_dir=sdir,
+            expected_public_key=pub_hex,
+            sync_pins=False,
+        )
+        raise AssertionError("Expected ValueError on 1-byte tamper")
+    except ValueError:
+        pass
+
+    client = _make_client()
+    headers = {"X-Admin-Key": "test-operator-secret-key"}
+    with patch("auth._is_trusted_local_runtime_host", return_value=False):
+        r_bad = client.post(
+            "/api/microsec/ingest-receipts",
+            headers=headers,
+            json={
+                "awseal": seal_doc,
+                "files_raw": {"active_rules.json": raw_active + " ", "manifest.json": raw_manifest},
+                "expected_public_key": pub_hex,
+                "source": "aither-threat-feed",
+            },
+        )
+        assert r_bad.status_code == 400
+        # External unauthenticated POST /sync-threatfeed and /prospectors/refresh fail closed (403)
+        assert client.post("/api/microsec/sync-threatfeed").status_code == 403
+        assert client.post("/api/microsec/prospectors/refresh").status_code == 403
+
+
+def test_prospector_periodic_refresh_bounded(isolated_env: Path):
+    if _find_test_binary() is None:
+        pytest.skip("awzeal_microsec static ELF not present on this test host")
+
+    microsec_swarm.deploy_prospector(name="Ashburn Corridor", lat=39.04, lng=-77.48, radius_km=150, sync_pins=False)
+    microsec_swarm.deploy_prospector(name="London Hub", lat=51.51, lng=-0.13, radius_km=150, sync_pins=False)
+
+    # Full refresh updates both corridors cleanly
+    res = microsec_swarm.refresh_deployed_prospectors(max_wall_s=15.0, sync_pins=False)
+    assert res["ok"] is True
+    assert res["refreshed"] == 2
+    assert res["total_zones"] == 2
+
+    # Tiny wall budget caps refresh after 1st corridor
+    res_cap = microsec_swarm.refresh_deployed_prospectors(max_wall_s=0.00001, sync_pins=False)
+    assert res_cap["ok"] is True
+    assert res_cap["refreshed"] == 1
