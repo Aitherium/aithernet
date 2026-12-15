@@ -29,6 +29,15 @@ logger = logging.getLogger("services.data_fetcher")
 _RE_AIRLINE_CODE_1 = re.compile(r"^([A-Z]{3})\d")
 _RE_AIRLINE_CODE_2 = re.compile(r"^([A-Z]{3})[A-Z\d]")
 
+# Reusable bounded pools so 60s flight ticks don't churn fresh OS threads & glibc arenas.
+_ADSB_REGION_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="adsb-region"
+)
+_ENRICHMENT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="flight-enrich"
+)
+_enrichment_in_flight = threading.Lock()
+
 
 def detect_gps_jamming_zones(
     raw_flights: list[dict],
@@ -943,8 +952,7 @@ def _fetch_adsb_lol_regions():
         return []
 
     all_flights = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        results = pool.map(_fetch_region, regions)
+    results = list(_ADSB_REGION_EXECUTOR.map(_fetch_region, regions))
     for region_flights in results:
         all_flights.extend(region_flights)
     return all_flights
@@ -1117,10 +1125,19 @@ def fetch_flights():
         # Phase 2: always run — OpenSky is the fallback when adsb.lol blocks us
         # (it has been known to 451 the bulk regional endpoint), and supplemental
         # gap-fill should always run regardless of Phase 1 success.
-        threading.Thread(
-            target=_enrich_with_opensky_and_supplemental,
-            args=(adsb_flights,),
-            daemon=True,
-        ).start()
+        def _run_enrichment_guarded(flights_copy):
+            try:
+                _enrich_with_opensky_and_supplemental(flights_copy)
+            finally:
+                _enrichment_in_flight.release()
+
+        if _enrichment_in_flight.acquire(blocking=False):
+            try:
+                _ENRICHMENT_EXECUTOR.submit(_run_enrichment_guarded, adsb_flights)
+            except Exception:
+                _enrichment_in_flight.release()
+                raise
+        else:
+            logger.debug("Skipping overlapping OpenSky/supplemental enrichment tick")
     except Exception as e:
         logger.error(f"Error fetching flights: {e}")

@@ -19,4 +19,10 @@ if [ -z "${PRIVACY_CORE_ALLOWED_SHA256:-}" ] && [ -f /app/libprivacy_core.so ]; 
   export PRIVACY_CORE_ALLOWED_SHA256
 fi
 
+# Keep glibc allocator arenas & mmap threshold bounded for multi-threaded Python.
+: "${MALLOC_ARENA_MAX:=2}"
+: "${MALLOC_MMAP_THRESHOLD_:=131072}"
+: "${MALLOC_TRIM_THRESHOLD_:=131072}"
+export MALLOC_ARENA_MAX MALLOC_MMAP_THRESHOLD_ MALLOC_TRIM_THRESHOLD_
+
 exec "$@"

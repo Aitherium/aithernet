@@ -14,12 +14,15 @@ Heavy logic has been extracted into services/fetchers/:
   - geo.py                — ships, airports, frontlines, GDELT, LiveUAMap
 """
 
+import ctypes
+import gc
 import logging
 import concurrent.futures
 import json
 import math
 import os
 import random
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -163,6 +166,40 @@ _SHARED_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 _SLOW_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=max(1, _HEAVY_FETCH_WORKERS), thread_name_prefix="fetch-slow"
 )
+
+_LIBC_MALLOC_TRIM = None
+_LIBC_INIT_DONE = False
+_LIBC_INIT_LOCK = threading.Lock()
+
+
+def reclaim_process_memory() -> bool:
+    """Collect cyclic Python garbage and ask glibc to return free heap pages to Linux."""
+    global _LIBC_MALLOC_TRIM, _LIBC_INIT_DONE
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    if not sys.platform.startswith("linux"):
+        return False
+    if not _LIBC_INIT_DONE:
+        with _LIBC_INIT_LOCK:
+            if not _LIBC_INIT_DONE:
+                try:
+                    libc = ctypes.CDLL("libc.so.6")
+                    fn = getattr(libc, "malloc_trim", None)
+                    if fn is not None:
+                        fn.argtypes = [ctypes.c_size_t]
+                        fn.restype = ctypes.c_int
+                        _LIBC_MALLOC_TRIM = fn
+                except Exception:
+                    _LIBC_MALLOC_TRIM = None
+                _LIBC_INIT_DONE = True
+    if _LIBC_MALLOC_TRIM is None:
+        return False
+    try:
+        return bool(_LIBC_MALLOC_TRIM(0))
+    except Exception:
+        return False
 
 
 def _cache_json_safe(value):
@@ -512,6 +549,7 @@ def update_slow_data():
     from services.fetchers._store import bump_data_version
     bump_data_version()
     _save_intel_startup_cache()
+    reclaim_process_memory()
     logger.info("Slow-tier update complete.")
 
 
@@ -962,6 +1000,7 @@ def start_scheduler():
             maybe_refresh_gt_analytics()
         except Exception as exc:
             logger.error("GT analytics refresh after gdelt failed: %s", exc)
+        reclaim_process_memory()
 
     _scheduler.add_job(
         lambda: _run_task_with_health_on_executor(_SLOW_EXECUTOR, _fetch_gdelt_with_gt, "fetch_gdelt"),

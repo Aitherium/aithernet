@@ -823,10 +823,13 @@ from datetime import datetime
 from pathlib import Path
 from threading import Lock as TMLock
 
-# Snapshot storage
+# Snapshot storage (bounded in RAM to prevent multi-day heap growth)
 _snapshots: list[dict] = []
 _snapshots_lock = TMLock()
-_snapshot_max = 1000  # max retained snapshots
+try:
+    _snapshot_max = max(16, int(str(os.environ.get("SHADOWBROKER_TM_MAX_SNAPSHOTS", "120")).strip()))
+except (TypeError, ValueError):
+    _snapshot_max = 120
 
 # Configuration
 _timemachine_config: dict = {
@@ -837,7 +840,7 @@ _timemachine_config: dict = {
                 "military_flights", "ships", "satellites",
                 "tracked_flights", "private_jets",
             ],
-            "max_snapshots": 672,
+            "max_snapshots": min(96, _snapshot_max),
         },
         "standard": {
             "interval_minutes": 120,
@@ -846,7 +849,7 @@ _timemachine_config: dict = {
                 "sigint", "gps_jamming", "correlations",
                 "liveuamap", "firms_fires",
             ],
-            "max_snapshots": 84,
+            "max_snapshots": min(24, _snapshot_max),
         },
     },
     "preset": "active",
@@ -1014,6 +1017,23 @@ def _load_snapshots():
             logger.warning("Time Machine: failed to load legacy snapshots: %s", e)
 
 
+def _prune_snapshots_locked() -> None:
+    """Enforce per-profile and global retention caps. Caller must hold _snapshots_lock."""
+    profile_caps = {
+        "auto_high_freq": int(_timemachine_config["profiles"]["high_freq"].get("max_snapshots") or 96),
+        "auto_standard": int(_timemachine_config["profiles"]["standard"].get("max_snapshots") or 24),
+    }
+    for prof_label, cap in profile_caps.items():
+        if cap <= 0:
+            continue
+        matching_idx = [i for i, s in enumerate(_snapshots) if s.get("profile") == prof_label]
+        if len(matching_idx) > cap:
+            drop_set = set(matching_idx[:-cap])
+            _snapshots[:] = [s for i, s in enumerate(_snapshots) if i not in drop_set]
+    if len(_snapshots) > _snapshot_max:
+        _snapshots[:] = _snapshots[-_snapshot_max:]
+
+
 def _save_snapshots_to_disk():
     """Persist snapshots to disk as gzip-compressed JSON.
 
@@ -1023,9 +1043,13 @@ def _save_snapshots_to_disk():
     try:
         _TM_DIR.mkdir(parents=True, exist_ok=True)
         gz_file = _TM_DIR / "snapshots.json.gz"
-        data = json.dumps(_snapshots[-_snapshot_max:], separators=(",", ":")).encode("utf-8")
-        with gzip.open(gz_file, "wb", compresslevel=6) as f:
+        tmp_file = _TM_DIR / "snapshots.json.gz.tmp"
+        with _snapshots_lock:
+            to_save = list(_snapshots[-_snapshot_max:])
+        data = json.dumps(to_save, separators=(",", ":")).encode("utf-8")
+        with gzip.open(tmp_file, "wb", compresslevel=6) as f:
             f.write(data)
+        os.replace(tmp_file, gz_file)
         # Remove legacy uncompressed file after successful gzip write
         legacy_file = _TM_DIR / "snapshots.json"
         if legacy_file.exists():
@@ -1096,8 +1120,7 @@ def _take_snapshot_internal(
 
     with _snapshots_lock:
         _snapshots.append(snapshot)
-        if len(_snapshots) > _snapshot_max:
-            _snapshots[:] = _snapshots[-_snapshot_max:]
+        _prune_snapshots_locked()
 
     _save_snapshots_to_disk()
 

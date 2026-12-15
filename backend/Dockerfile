@@ -112,6 +112,13 @@ USER backenduser
 # headless_shell on Linux arm64.
 RUN python -c "import os; from pathlib import Path; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); path=p.chromium.executable_path; assert os.path.isfile(path), path; assert os.access(path, os.X_OK), path; root=Path(os.environ['PLAYWRIGHT_BROWSERS_PATH']); shells=[s for s in root.glob('chromium_headless_shell-*/*/*') if s.name in {'chrome-headless-shell','headless_shell'} and s.is_file() and os.access(s, os.X_OK)]; assert shells, list(root.glob('chromium_headless_shell-*/*/*')); print('Playwright runtime browser:', path, 'headless-shell:', shells[0]); p.stop()"
 
+# Bound glibc per-thread malloc arenas and pin mmap/trim thresholds so
+# multi-threaded Python JSON/orjson bursts return freed pages to the OS
+# instead of ratcheting dozens of 64 MiB arenas toward cgroup OOM.
+ENV MALLOC_ARENA_MAX=2
+ENV MALLOC_MMAP_THRESHOLD_=131072
+ENV MALLOC_TRIM_THRESHOLD_=131072
+
 # Expose port
 EXPOSE 8000
 

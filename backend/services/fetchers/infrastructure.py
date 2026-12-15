@@ -4,13 +4,34 @@ import json
 import time
 import heapq
 import logging
+from datetime import datetime
 from pathlib import Path
 from cachetools import TTLCache
 from services.network_utils import fetch_with_curl, outbound_user_agent
-from services.fetchers._store import latest_data, _data_lock, _mark_fresh
+from services.fetchers._store import latest_data, source_timestamps, _data_lock, _mark_fresh
 from services.fetchers.retry import with_retry
 
 logger = logging.getLogger(__name__)
+
+# Track (resolved_path, st_mtime_ns, st_size) for immutable on-disk reference
+# datasets so 5-minute slow-tier cycles don't re-parse ~40K identical dicts
+# every tick and churn glibc arenas.
+_STATIC_FILE_SIGS: dict[str, tuple[str, int, int]] = {}
+
+
+def _static_layer_unchanged(key: str, path: Path) -> tuple[bool, tuple[str, int, int] | None]:
+    if not path.exists():
+        return False, None
+    try:
+        st = path.stat()
+        sig = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return False, None
+    with _data_lock:
+        if _STATIC_FILE_SIGS.get(key) == sig and bool(latest_data.get(key)):
+            source_timestamps[key] = datetime.utcnow().isoformat()
+            return True, sig
+    return False, sig
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +261,9 @@ def fetch_datacenters():
     Always loads from disk; /api/live-data/slow gates the payload on the
     datacenters layer toggle so enabling the layer can render immediately.
     """
+    unchanged, sig = _static_layer_unchanged("datacenters", _DC_GEOCODED_PATH)
+    if unchanged:
+        return
     dcs = []
     try:
         if not _DC_GEOCODED_PATH.exists():
@@ -278,6 +302,8 @@ def fetch_datacenters():
         logger.error(f"Error loading data centers: {e}")
     with _data_lock:
         latest_data["datacenters"] = dcs
+        if dcs and sig is not None:
+            _STATIC_FILE_SIGS["datacenters"] = sig
     if dcs:
         _mark_fresh("datacenters")
 
@@ -290,6 +316,9 @@ _MILITARY_BASES_PATH = Path(__file__).parent.parent.parent / "data" / "military_
 
 def fetch_military_bases():
     """Load static military base locations (Western Pacific focus)."""
+    unchanged, sig = _static_layer_unchanged("military_bases", _MILITARY_BASES_PATH)
+    if unchanged:
+        return
     bases = []
     try:
         if not _MILITARY_BASES_PATH.exists():
@@ -315,6 +344,8 @@ def fetch_military_bases():
         logger.error(f"Error loading military bases: {e}")
     with _data_lock:
         latest_data["military_bases"] = bases
+        if bases and sig is not None:
+            _STATIC_FILE_SIGS["military_bases"] = sig
     if bases:
         _mark_fresh("military_bases")
 
@@ -327,6 +358,9 @@ _POWER_PLANTS_PATH = Path(__file__).parent.parent.parent / "data" / "power_plant
 
 def fetch_power_plants():
     """Load WRI Global Power Plant Database (~35K facilities)."""
+    unchanged, sig = _static_layer_unchanged("power_plants", _POWER_PLANTS_PATH)
+    if unchanged:
+        return
     plants = []
     try:
         if not _POWER_PLANTS_PATH.exists():
@@ -353,6 +387,8 @@ def fetch_power_plants():
         logger.error(f"Error loading power plants: {e}")
     with _data_lock:
         latest_data["power_plants"] = plants
+        if plants and sig is not None:
+            _STATIC_FILE_SIGS["power_plants"] = sig
     if plants:
         _mark_fresh("power_plants")
 

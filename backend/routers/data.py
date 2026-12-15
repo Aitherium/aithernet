@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -22,9 +23,20 @@ router = APIRouter()
 _refresh_lock = threading.Lock()
 
 # ETag → serialized live-data body. Natural invalidation via etag change.
-_LIVE_DATA_BYTES_CACHE_MAX = 32
+# Keep only the active version per route prefix (plus bounded LRU cap) so
+# 10–16 MiB historical snapshots don't linger in RAM after data_version bumps.
+def _resolve_live_data_cache_max() -> int:
+    try:
+        raw = int(str(os.environ.get("SHADOWBROKER_LIVE_DATA_CACHE_MAX", "8")).strip())
+    except (TypeError, ValueError):
+        raw = 8
+    return max(2, min(raw, 32))
+
+
+_LIVE_DATA_BYTES_CACHE_MAX = _resolve_live_data_cache_max()
 _LIVE_DATA_BYTES_CACHE: OrderedDict[str, bytes] = OrderedDict()
 _LIVE_DATA_BYTES_CACHE_LOCK = threading.Lock()
+_VERSIONED_ETAG_RE = re.compile(r"^(.*\|)v\d+-l\d+$")
 
 
 class ViewportUpdate(BaseModel):
@@ -210,7 +222,17 @@ def _cached_live_data_bytes(etag: str, build_payload_fn: Callable[[], dict]) -> 
 
     body = _live_data_json_bytes(build_payload_fn())
 
+    prefix_match = _VERSIONED_ETAG_RE.match(etag)
+    versioned_prefix = prefix_match.group(1) if prefix_match else None
+
     with _LIVE_DATA_BYTES_CACHE_LOCK:
+        if versioned_prefix:
+            stale_keys = [
+                k for k in _LIVE_DATA_BYTES_CACHE
+                if k != etag and k.startswith(versioned_prefix) and _VERSIONED_ETAG_RE.match(k)
+            ]
+            for stale_key in stale_keys:
+                _LIVE_DATA_BYTES_CACHE.pop(stale_key, None)
         _LIVE_DATA_BYTES_CACHE[etag] = body
         _LIVE_DATA_BYTES_CACHE.move_to_end(etag)
         while len(_LIVE_DATA_BYTES_CACHE) > _LIVE_DATA_BYTES_CACHE_MAX:
