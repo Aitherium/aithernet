@@ -1532,54 +1532,102 @@ export function MicrosecSwarmHud({
             </div>
           )}
 
-          <div className="grid grid-cols-3 gap-x-2 gap-y-1 border-t border-white/[0.08] bg-[#0C0E13] px-3 py-1.5 text-[9px] font-mono">
+          <div className="grid grid-cols-4 gap-x-1.5 gap-y-1 border-t border-white/[0.08] bg-[#0C0E13] px-2.5 py-1.5 text-[8.5px] font-mono">
+            <a
+              href="https://swarm100k.agentvs.ai/"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 text-cyan-300 hover:text-cyan-100 truncate font-semibold"
+            >
+              Swarm100K <ExternalLink size={8} className="shrink-0" />
+            </a>
+            <a
+              href="https://agentvs.ai/secbench"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 text-emerald-300 hover:text-emerald-100 truncate font-semibold"
+            >
+              SecBench <ExternalLink size={8} className="shrink-0" />
+            </a>
             <a
               href="https://swarm10k.agentvs.ai/"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 text-cyan-400 hover:text-cyan-200 truncate"
+              className="inline-flex items-center gap-0.5 text-cyan-400 hover:text-cyan-200 truncate"
             >
-              Swarm10K <ExternalLink size={9} className="shrink-0" />
+              Swarm10K <ExternalLink size={8} className="shrink-0" />
             </a>
             <a
               href="https://blog.aitherium.com/blog/from-11068-zero-libc-agents-to-autonomous-soc-and-shadowbroker"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center justify-center gap-1 text-amber-300 hover:text-amber-100 truncate"
+              className="inline-flex items-center justify-end gap-0.5 text-amber-300 hover:text-amber-100 truncate"
             >
-              Intel Blog <ExternalLink size={9} className="shrink-0" />
+              Intel Blog <ExternalLink size={8} className="shrink-0" />
             </a>
             <a
               href="https://huggingface.co/Aitherium/awzeal-microsec"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center justify-end gap-1 text-violet-300 hover:text-violet-100 truncate"
+              className="inline-flex items-center gap-0.5 text-violet-300 hover:text-violet-100 truncate"
             >
-              HF Runtime <ExternalLink size={9} className="shrink-0" />
+              HF Runtime <ExternalLink size={8} className="shrink-0" />
             </a>
             <a
               href="https://huggingface.co/datasets/Aitherium/awzeal-microsec-11068-receipts"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-100 truncate"
+              className="inline-flex items-center gap-0.5 text-indigo-300 hover:text-indigo-100 truncate"
             >
-              HF Receipts <ExternalLink size={9} className="shrink-0" />
+              HF Receipts <ExternalLink size={8} className="shrink-0" />
+            </a>
+            <a
+              href="https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 text-fuchsia-300 hover:text-fuchsia-100 truncate"
+            >
+              HF 128E <ExternalLink size={8} className="shrink-0" />
+            </a>
+            <a
+              href="https://github.com/Aitherium/awpack"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center justify-end gap-0.5 text-sky-300 hover:text-sky-100 truncate"
+            >
+              awpack <ExternalLink size={8} className="shrink-0" />
+            </a>
+            <a
+              href="https://swarm10k.a30.run/"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 text-teal-300 hover:text-teal-100 truncate"
+            >
+              a30.run <ExternalLink size={8} className="shrink-0" />
+            </a>
+            <a
+              href="https://a30.sh/microsec"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 text-teal-400 hover:text-teal-200 truncate"
+            >
+              a30.sh <ExternalLink size={8} className="shrink-0" />
             </a>
             <a
               href="https://www.openaw.org/nixmas"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center justify-center gap-1 text-rose-300 hover:text-rose-100 truncate"
+              className="inline-flex items-center gap-0.5 text-rose-300 hover:text-rose-100 truncate"
             >
-              NixMAS <ExternalLink size={9} className="shrink-0" />
+              NixMAS <ExternalLink size={8} className="shrink-0" />
             </a>
             <a
               href="https://live.agentvs.ai/?stage=swarm"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center justify-end gap-1 text-emerald-400 hover:text-emerald-200 truncate"
+              className="inline-flex items-center justify-end gap-0.5 text-emerald-400 hover:text-emerald-200 truncate"
             >
-              Live Stage <ExternalLink size={9} className="shrink-0" />
+              Live Stage <ExternalLink size={8} className="shrink-0" />
             </a>
           </div>
         </div>
