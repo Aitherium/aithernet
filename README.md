@@ -7,18 +7,21 @@
 </p>
 
 
-> **About this fork.** This is the fork that runs **https://shadowbroker.aitherium.com**,
-> hosted by Aitherium. It is not the official project: the original is
+> **About this fork.** This is the Aitherium fork that runs **[https://shadowbroker.aitherium.com](https://shadowbroker.aitherium.com)**,
+> hosted by Aitherium. It is not the upstream project: the original is
 > [BigBodyCobain/Shadowbroker](https://github.com/BigBodyCobain/Shadowbroker)
-> ([shadowbroker.dev](https://shadowbroker.dev)), and all credit for Shadowbroker is theirs.
+> ([shadowbroker.dev](https://shadowbroker.dev)), and all credit for upstream Shadowbroker is theirs.
 >
-> **What we changed:** `SHADOWBROKER_PUBLIC_READ_ROUTES` (off by default). When on, anonymous
-> visitors can read the public map data (layers, pins, Time Machine snapshots, scraper and
-> market status). API keys, the agent shell, wormhole/mesh control and every write still
-> need the operator key. See PR #2 and `backend/tests/test_public_read_routes.py`.
+> **What Aitherium added on top of upstream:**
+> - **Obsidian Command HUD & Zero-Libc Microsec Swarm (`awzeal_microsec`):** Compiled 14.8 KB static x86_64 ELF (`/app/bin/awzeal_microsec`), live 30fps WebGL animated Prospector swarm arcs and radar sweep rings, clickable Prospector/threat map markers, Ed25519 `awseal` receipt verification, fail-closed `:8240` signed SOC receipt bridge, periodic Prospector refresh, and CISA KEV timezone fixes.
+> - **IMF Multi-Agent Intelligence Dossiers (`/dossiers` & `ImfDossiersDrawer`):** Native `DOSSIERS` top-bar drawer + `/dossiers` page + `/api/dossiers/console` IMF Mission Console, autonomous `$0` local-LLM analyst (`AitherZeal-35B` / `Bonsai 2.5` via `AITHER_MICROSCHEDULER_URL`), auto-geocoding, server-side `chatterbox:aither` voice tape synthesis, Ed25519 sealed packages, HMAC/Bearer operator auth, and self-destructing dead-drop routes.
+> - **Native `AW* STACK` Sovereign Bricks UI & Backend:** Full integration of all 8 `aw*` sovereign bricks (`awiam`, `awdit`, `awseal`, `awshare`, `awrtifact`, `awnest`, `awnboard`, `awtunnel`) across backend routes, auth proxy, and native `AW* STACK` UI.
+> - **AitherNet Index & Ecosystem Integration:** Direct integration of [index.aitherium.com](https://index.aitherium.com) & `a30.sh` catalog, plus SSR `/sitemap.xml`, `/robots.txt`, and Wave-3 ecosystem links (`Swarm100K`, `SecBench`, `a30.run`, `a30.sh`, `awpack`, `AitherZeal-35B-v2`).
+> - **Aither Twins, My Worlds & Hearth 3D Terrarium:** Native MapLibre Aither Twins & Spaces layer, My Worlds drawer, `/api/ground-truth` packet, Drop Agent anywhere, live `twin.reaction` SSE thought bubbles + CNS neurochemistry pills + nearest CCTV preview, 3D Hearth Interior PiP, owner IoT VLAN Shield, and fail-closed `/api/aither-explore` & `/api/aither-hearth` proxies with Aionyn/AitherIdentity RBAC.
+> - **Civic-First UX, Public-Read Boundary & Runtime Hardening:** AitherOS civic layers (ALPR, data centers, federal construction via `/api/civic-proxy`, civic candidates, `/api/place-search`), mobile/phone layout, Veil `frame-ancestors` allowlist, `SHADOWBROKER_PUBLIC_READ_ROUTES` (anonymous read-only public map while keeping API keys, agent shell, wormhole, and all writes operator-gated), `MALLOC_ARENA_MAX=2`, stale live-data ETag eviction, lock-free microsec read snapshots, and bounded Time Machine / snippet caches.
 >
 > **Source (AGPL-3.0, section 13):** the hosted site runs this repository's `main`. Changes we
-> make for the hosted instance land here first, and we offer generally useful ones upstream.
+> make for the hosted instance land here first, and generally useful fixes are offered upstream.
 
 ---
 
