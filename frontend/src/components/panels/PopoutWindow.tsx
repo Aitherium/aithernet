@@ -82,7 +82,7 @@ export function PopoutPortal({ id, title, onClosed, children }: PopoutPortalProp
       win = popups.get(id)!;
     }
     const doc = win.document;
-    doc.title = `${title} · ShadowBroker`;
+    doc.title = `${title} · AitherNet`;
     mirrorRootAttrs(doc.documentElement);
     doc.head.replaceChildren();
     const meta = doc.createElement('meta');

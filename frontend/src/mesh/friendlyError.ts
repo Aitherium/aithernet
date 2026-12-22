@@ -17,11 +17,11 @@ const has = (...needles: string[]) => (lower: string) => needles.some((n) => low
 const RULES: Rule[] = [
   {
     test: has('failed to fetch', 'networkerror', 'network error', 'backend_unavailable', 'load failed'),
-    text: 'Could not reach your ShadowBroker backend. Check that it is running, then try again.',
+    text: 'Could not reach your AitherNet backend. Check that it is running, then try again.',
   },
   {
     test: has('local_control_plane_unavailable'),
-    text: 'The local ShadowBroker service is not answering yet. Give it a moment and try again.',
+    text: 'The local AitherNet service is not answering yet. Give it a moment and try again.',
   },
   {
     test: has('control_plane_rate_limited', 'rate limit', 'too many requests', 'cooldown'),
@@ -29,7 +29,7 @@ const RULES: Rule[] = [
   },
   {
     test: has('control_plane_request_failed:401', 'control_plane_request_failed:403', 'access denied', 'forbidden'),
-    text: 'This needs operator access. On the computer running ShadowBroker it works directly; from another device, sign in with the admin key in Settings first.',
+    text: 'This needs operator access. On the computer running AitherNet it works directly; from another device, sign in with the admin key in Settings first.',
   },
   {
     test: has(
@@ -45,7 +45,7 @@ const RULES: Rule[] = [
   },
   {
     test: has('privacy_core_attestation', 'privacy-core', 'privacy core'),
-    text: 'The private messaging library is not set up on this node. Restart ShadowBroker with the start script so it can build and register it.',
+    text: 'The private messaging library is not set up on this node. Restart AitherNet with the start script so it can build and register it.',
   },
   {
     test: has('gate access still syncing', 'gate_state_stale', 'gate state resynced', 'gate_state_resync'),
@@ -53,7 +53,7 @@ const RULES: Rule[] = [
   },
   {
     test: has('gate_local_runtime_required', 'local gate crypto is unavailable'),
-    text: 'This browser cannot run the room encryption locally. Open ShadowBroker in the desktop app or a current Chrome, Edge or Firefox.',
+    text: 'This browser cannot run the room encryption locally. Open AitherNet in the desktop app or a current Chrome, Edge or Firefox.',
   },
   {
     test: has('gate_envelope_required', 'gate_envelope_encrypt_failed', 'gate secret unavailable', 'gatesecretunavailable'),
@@ -77,7 +77,7 @@ const RULES: Rule[] = [
   },
   {
     test: has('prekey bundle not found', 'prekey lookup unavailable', 'delivery key has not reached', 'recipient unresolved'),
-    text: "That contact isn't reachable yet. Ask them to open ShadowBroker, or to share a fresh contact address.",
+    text: "That contact isn't reachable yet. Ask them to open AitherNet, or to share a fresh contact address.",
   },
   {
     test: has('dm_mls_initiate_failed', 'dm_mls_accept_failed', 'dm session', 'session_expired'),
