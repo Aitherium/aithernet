@@ -852,7 +852,7 @@ export default function AitherWorldsDrawer({
               type="button"
               data-testid="aither-worlds-map-toggle"
               onClick={onTogglePrivateLayer}
-              title="Toggle your private & family worlds on ShadowBroker Earth (visible only to you)"
+              title="Toggle your private & family worlds on AitherNet Earth (visible only to you)"
               className={`inline-flex items-center gap-1 px-1.5 py-1 rounded border text-[9px] font-bold tracking-wider uppercase transition-colors cursor-pointer ${
                 showPrivateLayer
                   ? 'border-amber-400/70 bg-amber-950/50 text-amber-200'
@@ -872,7 +872,7 @@ export default function AitherWorldsDrawer({
                 setShowCreate(false);
                 setPrivateDropStatus(null);
               }}
-              title="Drop a private/Hearth twin visible ONLY to you on ShadowBroker Earth"
+              title="Drop a private/Hearth twin visible ONLY to you on AitherNet Earth"
               className={`inline-flex items-center gap-1 px-1.5 py-1 rounded border text-[9px] font-bold tracking-wider transition-colors cursor-pointer ${
                 showPrivateDrop
                   ? 'border-fuchsia-400/80 bg-fuchsia-950/60 text-fuchsia-100'
@@ -1286,7 +1286,7 @@ export default function AitherWorldsDrawer({
                       }
                       onOpenChange(false);
                     }}
-                    title="Open docked 3D Hearth Interior PiP inside ShadowBroker Earth"
+                    title="Open docked 3D Hearth Interior PiP inside AitherNet Earth"
                     className="shrink-0 inline-flex items-center gap-1 px-2 py-1.5 rounded bg-[#07080B] hover:border-amber-400/70 border border-white/[0.16] text-[9.5px] font-bold tracking-wider uppercase text-zinc-200 hover:text-amber-100 transition-colors cursor-pointer"
                   >
                     <PictureInPicture2 size={10} />

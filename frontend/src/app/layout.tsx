@@ -14,11 +14,11 @@ const jetBrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'SHADOWBROKER // GLOBAL OSINT & ZERO-LIBC MICROSEC SWARM',
+  title: 'AITHERNET // GLOBAL OSINT & ZERO-LIBC MICROSEC SWARM',
   description:
     'Live global OSINT threat board powered by 14.8 KB zero-libc awzeal_microsec Prospector agents and Ed25519 awseal receipts.',
   alternates: {
-    canonical: 'https://shadowbroker.aitherium.com/',
+    canonical: 'https://aithernet.aitherium.com/',
   },
 };
 

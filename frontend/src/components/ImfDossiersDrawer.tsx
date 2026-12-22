@@ -221,7 +221,7 @@ export function ImfDossiersButton({
       type="button"
       data-testid="imf-dossiers-button"
       onClick={onClick}
-      title="Open ShadowBroker IMF Intelligence Dossiers & 7-Brick aw* Sovereign Stack"
+      title="Open AitherNet IMF Intelligence Dossiers & 7-Brick aw* Sovereign Stack"
       className={`pointer-events-auto inline-flex items-center gap-1.5 rounded border font-mono text-[10px] font-bold tracking-[0.15em] uppercase transition-colors cursor-pointer ${
         compact ? 'px-2 py-1' : 'px-2.5 py-1'
       } ${
@@ -849,11 +849,11 @@ export function ImfDossiersWorkspace({
       <div className="flex items-center justify-between gap-3 border-b border-white/[0.09] px-5 py-3.5 bg-[#0C0E13]">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-7 h-7 grid place-items-center border border-red-500/60 bg-red-500/12 text-red-400 font-mono text-xs font-bold shrink-0">
-            SB
+            AN
           </div>
           <div className="min-w-0">
             <div className="font-mono text-xs font-bold tracking-[0.16em] text-white truncate">
-              SHADOWBROKER // IMF DOSSIERS
+              AITHERNET // IMF DOSSIERS
             </div>
             <div className="font-mono text-[10px] tracking-[0.1em] text-zinc-400 truncate">
               SWARM OSINT · LOCAL $0 LLM · CHATTERBOX VOICE · 8-BRICK AW* STACK
@@ -961,8 +961,8 @@ export function ImfDossiersWorkspace({
               Operator Clearance Required
             </div>
             <p className="text-xs text-zinc-300">
-              Sign into ShadowBroker Settings (or Aitherium SSO) for automatic unlock, or paste your
-              ShadowBroker <code className="font-mono text-cyan-300">ADMIN_KEY</code> (or{' '}
+              Sign into AitherNet Settings (or Aitherium SSO) for automatic unlock, or paste your
+              AitherNet <code className="font-mono text-cyan-300">ADMIN_KEY</code> (or{' '}
               <code className="font-mono text-cyan-300">awiam:&lt;session&gt;</code>) once for this
               browser session.
             </p>
@@ -971,7 +971,7 @@ export function ImfDossiersWorkspace({
                 type="password"
                 value={adminKey}
                 onChange={(e) => setAdminKey(e.target.value)}
-                placeholder="ShadowBroker ADMIN_KEY or awiam:<session>"
+                placeholder="AitherNet ADMIN_KEY or awiam:<session>"
                 className="flex-1 bg-[#07080B] border border-white/20 px-3 py-1.5 font-mono text-xs text-white focus:border-cyan-400 outline-none"
               />
               <button
