@@ -18,6 +18,7 @@ import {
   Globe,
   KeyRound,
   Layers,
+  Link2,
   Loader2,
   MapPin,
   MessageSquare,
@@ -34,6 +35,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Users,
   Video,
   Volume2,
   Wind,
@@ -53,6 +55,7 @@ import {
   normalizeExpeditionTwin,
   TIMES_SQUARE_COORDS,
   type ExpeditionDarkMatterTarget,
+  type MultiplayerRoomsResponse,
 } from '@/lib/expeditionDarkMatter';
 
 export interface ExpeditionPickedCoords {
@@ -367,6 +370,8 @@ export function ExpeditionsWorkspace({
   >({});
   const [standalonePipTarget, setStandalonePipTarget] =
     useState<ExpeditionDarkMatterTarget | null>(null);
+  const [mpSummary, setMpSummary] = useState<MultiplayerRoomsResponse | null>(null);
+  const [tsInviteCopied, setTsInviteCopied] = useState(false);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -443,6 +448,29 @@ export function ExpeditionsWorkspace({
   useEffect(() => {
     void loadPresetsAndList();
   }, [loadPresetsAndList]);
+
+  // Poll live DarkMatter multiplayer room counts every 10s
+  useEffect(() => {
+    let cancelled = false;
+    const pollMp = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/multiplayer-rooms`, { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as MultiplayerRoomsResponse;
+        if (!cancelled && data && typeof data === 'object' && Array.isArray(data.rooms)) {
+          setMpSummary(data);
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+    void pollMp();
+    const id = window.setInterval(() => void pollMp(), 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, []);
 
   // Live SSE EventSource subscription for selected expedition!
   useEffect(() => {
@@ -1053,6 +1081,17 @@ export function ExpeditionsWorkspace({
         {tab === 'dispatch' && (
           <div className="space-y-5">
             {/* Featured Times Square Live 3D: Christmas Eve & NYE Quick-Experience Banner */}
+            {(() => {
+              const tsRoom = mpSummary?.rooms?.find((r) => r.room_id.startsWith('times-square'));
+              const tsOnlineCount = tsRoom?.player_count ?? mpSummary?.total_online ?? 0;
+              const tsInviteUrl = buildExpeditionDarkMatterUrl(
+                buildTimesSquareHolidayTarget('christmas_eve', {
+                  twin: agentPersona,
+                  room: tsRoom?.room_id || 'times-square-live',
+                }),
+                { embed: false },
+              );
+              return (
             <div
               data-testid="times-square-holiday-banner"
               className="relative overflow-hidden rounded-lg border border-amber-400/45 bg-gradient-to-br from-[#121024] via-[#0B1222] to-[#0B1B18] p-4 shadow-[0_0_28px_rgba(245,158,11,0.14)] space-y-3"
@@ -1064,7 +1103,17 @@ export function ExpeditionsWorkspace({
                       <Sparkles className="w-3 h-3 text-amber-300" />
                       FEATURED LIVE 3D WORLD
                     </span>
-                    <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-emerald-200">
+                    <span
+                      data-testid="ts-live-online-badge"
+                      className="inline-flex items-center gap-1 rounded border border-emerald-400/60 bg-emerald-500/20 px-2 py-0.5 font-mono text-[9px] font-bold uppercase text-emerald-200"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-pulse" />
+                      <Users className="w-3 h-3" />
+                      {tsOnlineCount > 0
+                        ? `${tsOnlineCount} ONLINE NOW · MULTIPLAYER`
+                        : 'MULTIPLAYER LIVE · JOIN ROOM'}
+                    </span>
+                    <span className="rounded border border-cyan-400/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-cyan-200">
                       DEC 24 · SNOW &amp; BALL DROP
                     </span>
                   </div>
@@ -1072,9 +1121,10 @@ export function ExpeditionsWorkspace({
                     Times Square Live 3D: Christmas Eve &amp; NYE
                   </h3>
                   <p className="text-[11px] text-zinc-300 leading-relaxed max-w-2xl">
-                    Step directly into Aither&rsquo;s embodied VRM body at Broadway &amp; 7th Ave:
-                    glowing jumbotrons, illuminated ruby TKTS steps, Duffy Square Christmas tree,
-                    drifting snow, NYC yellow cabs, and the live One Times Square 2027 Ball Drop &amp;
+                    Step directly into Aither&rsquo;s embodied VRM body at Broadway &amp; 7th Ave
+                    with live multiplayer explorers &amp; AI companions: glowing jumbotrons,
+                    illuminated ruby TKTS steps, Duffy Square Christmas tree, drifting snow, NYC
+                    yellow cabs, and the synchronized One Times Square 2027 Ball Drop &amp;
                     fireworks.
                   </p>
                 </div>
@@ -1093,7 +1143,10 @@ export function ExpeditionsWorkspace({
               <div className="flex flex-wrap items-center gap-2">
                 <a
                   href={buildExpeditionDarkMatterUrl(
-                    buildTimesSquareHolidayTarget('christmas_eve', { twin: agentPersona }),
+                    buildTimesSquareHolidayTarget('christmas_eve', {
+                      twin: agentPersona,
+                      room: tsRoom?.room_id || 'times-square-live',
+                    }),
                     { embed: false },
                   )}
                   target="_blank"
@@ -1106,7 +1159,11 @@ export function ExpeditionsWorkspace({
                 </a>
                 <a
                   href={buildExpeditionDarkMatterUrl(
-                    buildTimesSquareHolidayTarget('nye', { twin: agentPersona, countdown: 10 }),
+                    buildTimesSquareHolidayTarget('nye', {
+                      twin: agentPersona,
+                      countdown: 10,
+                      room: tsRoom?.room_id || 'times-square-live',
+                    }),
                     { embed: false },
                   )}
                   target="_blank"
@@ -1122,7 +1179,10 @@ export function ExpeditionsWorkspace({
                   data-testid="ts-inline-bodycam-btn"
                   onClick={() =>
                     openBodyCamPip(
-                      buildTimesSquareHolidayTarget('christmas_eve', { twin: agentPersona }),
+                      buildTimesSquareHolidayTarget('christmas_eve', {
+                        twin: agentPersona,
+                        room: tsRoom?.room_id || 'times-square-live',
+                      }),
                     )
                   }
                   className="inline-flex items-center gap-1.5 rounded border border-cyan-400/65 bg-cyan-500/18 px-3 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-cyan-100 hover:bg-cyan-500/30 cursor-pointer transition-colors"
@@ -1130,8 +1190,31 @@ export function ExpeditionsWorkspace({
                   <Video className="w-3.5 h-3.5 text-cyan-300" />
                   Inline 3D Body Cam
                 </button>
+                <button
+                  type="button"
+                  data-testid="ts-copy-mp-invite-btn"
+                  onClick={() => {
+                    try {
+                      void navigator.clipboard?.writeText(tsInviteUrl);
+                    } catch {
+                      /* ignore */
+                    }
+                    setTsInviteCopied(true);
+                    window.setTimeout(() => setTsInviteCopied(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded border border-white/20 bg-white/8 px-3 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-zinc-100 hover:border-emerald-400/60 hover:text-emerald-200 cursor-pointer transition-colors"
+                >
+                  {tsInviteCopied ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <Link2 className="w-3.5 h-3.5 text-emerald-300" />
+                  )}
+                  {tsInviteCopied ? 'Invite Copied!' : 'Copy Multiplayer Invite'}
+                </button>
               </div>
             </div>
+              );
+            })()}
 
             <form
               onSubmit={handleLaunchCustom}

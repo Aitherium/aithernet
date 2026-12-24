@@ -14,7 +14,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Compass, ExternalLink, Home, Maximize2, Minimize2, Sparkles, X } from 'lucide-react';
+import { Check, Compass, ExternalLink, Home, Link2, Maximize2, Minimize2, Sparkles, Users, X } from 'lucide-react';
 import {
   buildDarkMatterWorldUrl,
   districtColor,
@@ -101,6 +101,7 @@ export default function DarkMatterPipPanel({
   const [expanded, setExpanded] = useState(false);
   const [liveWalkPose, setLiveWalkPose] = useState<ExpeditionWalkedPose | null>(null);
   const [viewMode, setViewMode] = useState<'1p' | '3p'>('3p');
+  const [inviteCopied, setInviteCopied] = useState(false);
   const [holidayEvent, setHolidayEvent] = useState<'christmas_eve' | 'nye'>(
     expedition?.event === 'nye' ? 'nye' : 'christmas_eve',
   );
@@ -149,8 +150,16 @@ export default function DarkMatterPipPanel({
 
   const fullTabUrl = useMemo(() => {
     if (isExpedition && expedition) {
+      const activeRoom =
+        liveWalkPose?.multiplayer?.roomId ||
+        expedition.room ||
+        (isNearTimesSquare(expedition.lat, expedition.lng) ? 'times-square-live' : undefined);
       return buildExpeditionDarkMatterUrl(
-        showTimesSquareControls ? { ...expedition, event: holidayEvent } : expedition,
+        {
+          ...expedition,
+          ...(showTimesSquareControls ? { event: holidayEvent } : {}),
+          ...(activeRoom ? { room: activeRoom } : {}),
+        },
         { embed: false, returnOrigin },
       );
     }
@@ -158,7 +167,43 @@ export default function DarkMatterPipPanel({
       return buildHearth3DUrl({ returnOrigin });
     }
     return buildDarkMatterWorldUrl(pin!, { explore: true, returnOrigin });
-  }, [isExpedition, expedition, showTimesSquareControls, holidayEvent, isHearth, pin, returnOrigin]);
+  }, [
+    isExpedition,
+    expedition,
+    liveWalkPose?.multiplayer?.roomId,
+    showTimesSquareControls,
+    holidayEvent,
+    isHearth,
+    pin,
+    returnOrigin,
+  ]);
+
+  const handleCopyMultiplayerInvite = () => {
+    if (!isExpedition || !expedition) return;
+    const activeRoom =
+      liveWalkPose?.multiplayer?.roomId ||
+      expedition.room ||
+      (isNearTimesSquare(expedition.lat, expedition.lng) ? 'times-square-live' : undefined);
+    const inviteUrl = buildExpeditionDarkMatterUrl(
+      {
+        ...expedition,
+        lat: liveWalkPose?.lat ?? expedition.lat,
+        lng: liveWalkPose?.lng ?? expedition.lng,
+        ...(showTimesSquareControls ? { event: holidayEvent } : {}),
+        ...(activeRoom ? { room: activeRoom } : {}),
+        countdown: undefined,
+        name: undefined,
+      },
+      { embed: false },
+    );
+    try {
+      void navigator.clipboard?.writeText(inviteUrl);
+    } catch {
+      /* ignore clipboard denial */
+    }
+    setInviteCopied(true);
+    window.setTimeout(() => setInviteCopied(false), 2000);
+  };
 
   const sendHolidayEvent = (
     nextEvent: DarkMatterHolidayEvent,
@@ -379,6 +424,15 @@ export default function DarkMatterPipPanel({
               <span className="text-[9px] text-zinc-400 truncate hidden sm:inline">
                 {expedition.label}
               </span>
+              {liveWalkPose?.multiplayer?.connected && (
+                <span
+                  data-testid="darkmatter-pip-mp-badge"
+                  className="inline-flex items-center gap-1 px-1 py-[0.5px] rounded bg-emerald-500/15 border border-emerald-400/50 text-[8.5px] text-emerald-200 shrink-0"
+                >
+                  <Users size={9} />
+                  {(liveWalkPose.multiplayer.peerCount ?? 0) + 1} LIVE
+                </span>
+              )}
               {liveWalkPose && (
                 <span className="px-1 py-[0.5px] rounded bg-emerald-500/15 border border-emerald-400/40 text-[8.5px] text-emerald-200 shrink-0">
                   {liveWalkPose.lat.toFixed(4)}, {liveWalkPose.lng.toFixed(4)}
@@ -417,26 +471,38 @@ export default function DarkMatterPipPanel({
         </div>
         <div className="flex items-center gap-1 shrink-0">
           {isExpedition && (
-            <button
-              type="button"
-              data-testid="darkmatter-pip-pov-toggle"
-              onClick={() => {
-                const nextMode: '1p' | '3p' = viewMode === '3p' ? '1p' : '3p';
-                setViewMode(nextMode);
-                try {
-                  iframeRef.current?.contentWindow?.postMessage(
-                    { type: 'dm:setMode', mode: nextMode },
-                    DARKMATTER_CORE_ORIGIN,
-                  );
-                } catch {
-                  /* ignore */
-                }
-              }}
-              title="Toggle 1st-Person POV vs 3rd-Person Over-Shoulder Camera (V)"
-              className="px-1.5 py-0.5 rounded border border-cyan-400/45 bg-cyan-500/15 text-[9px] font-bold text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
-            >
-              {viewMode === '1p' ? '1P POV' : '3P CAM'}
-            </button>
+            <>
+              <button
+                type="button"
+                data-testid="darkmatter-pip-copy-invite"
+                onClick={handleCopyMultiplayerInvite}
+                title="Copy Multiplayer Invite link so friends spawn in this same 3D room"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-emerald-400/55 bg-emerald-500/15 text-[8.5px] font-bold uppercase text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+              >
+                {inviteCopied ? <Check size={9} /> : <Link2 size={9} />}
+                <span>{inviteCopied ? 'Copied' : 'Invite'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="darkmatter-pip-pov-toggle"
+                onClick={() => {
+                  const nextMode: '1p' | '3p' = viewMode === '3p' ? '1p' : '3p';
+                  setViewMode(nextMode);
+                  try {
+                    iframeRef.current?.contentWindow?.postMessage(
+                      { type: 'dm:setMode', mode: nextMode },
+                      DARKMATTER_CORE_ORIGIN,
+                    );
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+                title="Toggle 1st-Person POV vs 3rd-Person Over-Shoulder Camera (V)"
+                className="px-1.5 py-0.5 rounded border border-cyan-400/45 bg-cyan-500/15 text-[9px] font-bold text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+              >
+                {viewMode === '1p' ? '1P POV' : '3P CAM'}
+              </button>
+            </>
           )}
           <a
             href={fullTabUrl}

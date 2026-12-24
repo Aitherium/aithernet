@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildExpeditionDarkMatterUrl,
   buildTimesSquareHolidayTarget,
@@ -13,6 +13,7 @@ import {
 } from '@/components/map/DarkMatterPipPanel';
 import { buildCsp } from '@/proxy';
 import { GET as getSitemap } from '@/app/sitemap.xml/route';
+import { GET as getMultiplayerRooms } from '@/app/api/multiplayer-rooms/route';
 
 describe('AitherNet Expeditions DarkMatter 3D integration & CSP', () => {
   it('builds exact DarkMatter full-screen and PiP embed URLs per contract', () => {
@@ -135,6 +136,71 @@ describe('AitherNet Expeditions DarkMatter 3D integration & CSP', () => {
     expect(nyeUrl.searchParams.get('countdown')).toBe('10');
     expect(nyeUrl.searchParams.get('embed')).toBe('1');
     expect(nyeUrl.searchParams.get('twin')).toBe('lyra');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('builds multiplayer room & display name params and parses multiplayer pose telemetry', () => {
+    const mpUrl = new URL(
+      buildExpeditionDarkMatterUrl(
+        buildTimesSquareHolidayTarget('christmas_eve', {
+          twin: 'aither',
+          room: 'ts-mp-verify',
+          name: 'Alice',
+        }),
+        { embed: false },
+      ),
+    );
+    expect(mpUrl.searchParams.get('room')).toBe('ts-mp-verify');
+    expect(mpUrl.searchParams.get('name')).toBe('Alice');
+    expect(mpUrl.searchParams.get('event')).toBe('christmas_eve');
+
+    const pose = extractWalkedPose({
+      lat: 40.758,
+      lng: -73.9855,
+      multiplayer: { connected: true, roomId: 'times-square-live', peerCount: 2 },
+    });
+    expect(pose?.multiplayer).toEqual({
+      connected: true,
+      roomId: 'times-square-live',
+      peerCount: 2,
+    });
+  });
+
+  it('proxies /api/multiplayer-rooms with no-store and fallback to public DarkMatter origin', async () => {
+    const payload = {
+      ok: true,
+      total_online: 3,
+      total_humans: 2,
+      total_agents: 1,
+      rooms: [
+        {
+          room_id: 'times-square-live',
+          label: 'Times Square NYC',
+          lat: 40.758,
+          lng: -73.9855,
+          event: 'christmas_eve',
+          player_count: 3,
+          human_count: 2,
+          agent_count: 1,
+          join_url: 'https://darkmatter-core.agentvs.ai/?room=times-square-live',
+        },
+      ],
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('internal timeout'))
+      .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 200 }));
+
+    const res = await getMultiplayerRooms();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toContain('no-store');
+    const json = await res.json();
+    expect(json.total_online).toBe(3);
+    expect(json.rooms[0].room_id).toBe('times-square-live');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('emits https://aithernet.aitherium.com in sitemap.xml', async () => {

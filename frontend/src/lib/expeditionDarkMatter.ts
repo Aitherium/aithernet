@@ -30,6 +30,36 @@ export interface ExpeditionDarkMatterTarget {
   accentColor?: string;
   event?: DarkMatterHolidayEvent;
   countdown?: number;
+  room?: string;
+  name?: string;
+}
+
+export interface ExpeditionMultiplayerTelemetry {
+  connected?: boolean;
+  roomId?: string;
+  peerCount?: number;
+}
+
+export interface MultiplayerRoomSummary {
+  room_id: string;
+  label: string;
+  lat: number;
+  lng: number;
+  event?: string | null;
+  player_count: number;
+  human_count: number;
+  agent_count: number;
+  ball_dropped?: boolean;
+  midnight_at_ms?: number | null;
+  join_url: string;
+}
+
+export interface MultiplayerRoomsResponse {
+  ok: boolean;
+  total_online: number;
+  total_humans: number;
+  total_agents: number;
+  rooms: MultiplayerRoomSummary[];
 }
 
 export interface ExpeditionHolidayTelemetry {
@@ -57,6 +87,7 @@ export interface ExpeditionWalkedPose {
   mode?: '1p' | '3p' | string;
   label?: string;
   holiday?: ExpeditionHolidayTelemetry;
+  multiplayer?: ExpeditionMultiplayerTelemetry;
   ts: number;
 }
 
@@ -74,7 +105,14 @@ export function isNearTimesSquare(lat: number, lng: number): boolean {
 /** Build a ready-to-launch Times Square Christmas Eve / NYE DarkMatter target. */
 export function buildTimesSquareHolidayTarget(
   event: DarkMatterHolidayEvent = 'christmas_eve',
-  opts?: { twin?: string; agentName?: string; countdown?: number; expeditionId?: string },
+  opts?: {
+    twin?: string;
+    agentName?: string;
+    countdown?: number;
+    expeditionId?: string;
+    room?: string;
+    name?: string;
+  },
 ): ExpeditionDarkMatterTarget {
   return {
     expeditionId: opts?.expeditionId || '',
@@ -86,6 +124,8 @@ export function buildTimesSquareHolidayTarget(
     accentColor: event === 'nye' ? '#f59e0b' : '#22d3ee',
     event,
     countdown: opts?.countdown,
+    room: opts?.room || 'times-square-live',
+    name: opts?.name,
   };
 }
 
@@ -130,6 +170,12 @@ export function buildExpeditionDarkMatterUrl(
   if (typeof target.countdown === 'number' && Number.isFinite(target.countdown) && target.countdown > 0) {
     url.searchParams.set('countdown', String(Math.round(target.countdown)));
   }
+  if (target.room) {
+    url.searchParams.set('room', target.room.slice(0, 64));
+  }
+  if (target.name) {
+    url.searchParams.set('name', target.name.slice(0, 48));
+  }
   if (opts?.returnOrigin) {
     url.searchParams.set('parent', opts.returnOrigin);
   }
@@ -173,6 +219,21 @@ export function extractWalkedPose(
       }
     : undefined;
 
+  const rawMp =
+    payload.multiplayer && typeof payload.multiplayer === 'object'
+      ? (payload.multiplayer as Record<string, unknown>)
+      : null;
+  const multiplayer: ExpeditionMultiplayerTelemetry | undefined = rawMp
+    ? {
+        connected: Boolean(rawMp.connected),
+        roomId: typeof rawMp.roomId === 'string' ? rawMp.roomId : undefined,
+        peerCount:
+          typeof rawMp.peerCount === 'number' && Number.isFinite(rawMp.peerCount)
+            ? rawMp.peerCount
+            : undefined,
+      }
+    : undefined;
+
   return {
     expeditionId: String(payload.expedition_id || payload.expedition || fallback?.expeditionId || ''),
     twin: normalizeExpeditionTwin(String(payload.twin || payload.handle || fallback?.twin || 'aither')),
@@ -190,6 +251,7 @@ export function extractWalkedPose(
     mode: typeof payload.mode === 'string' ? payload.mode : undefined,
     label: typeof payload.label === 'string' ? payload.label : undefined,
     holiday,
+    multiplayer,
     ts: Date.now(),
   };
 }

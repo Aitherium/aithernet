@@ -19,6 +19,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Layer, Marker, Popup, Source, type MapRef } from 'react-map-gl/maplibre';
 import {
   Camera,
+  Check,
   CloudRain,
   Compass,
   ExternalLink,
@@ -26,10 +27,12 @@ import {
   FileCheck2,
   Footprints,
   Landmark,
+  Link2,
   Navigation,
   Radar,
   Radio,
   Sparkles,
+  Users,
   Video,
   X,
 } from 'lucide-react';
@@ -42,8 +45,10 @@ import {
   EXPEDITION_FOLLOW_EVENT,
   extractWalkedPose,
   normalizeExpeditionTwin,
+  type DarkMatterHolidayEvent,
   type ExpeditionDarkMatterTarget,
   type ExpeditionWalkedPose,
+  type MultiplayerRoomSummary,
 } from '@/lib/expeditionDarkMatter';
 
 const EMPTY_FC: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
@@ -256,6 +261,9 @@ export default function ExpeditionsMapLayer({
     lng: number;
     label: string;
   } | null>(null);
+  const [mpRooms, setMpRooms] = useState<MultiplayerRoomSummary[]>([]);
+  const [selectedRoom, setSelectedRoom] = useState<MultiplayerRoomSummary | null>(null);
+  const [copiedRoomId, setCopiedRoomId] = useState<string>('');
 
   // 30fps smoothly interpolated positions per active expedition
   const tracksRef = useRef<Record<string, FlightTrackState>>({});
@@ -400,6 +408,40 @@ export default function ExpeditionsMapLayer({
       window.removeEventListener(EXPEDITIONS_REFRESH_EVENT, onRefresh);
     };
   }, [visible, hasActive, fetchAll]);
+
+  // Live Multiplayer Crowd Beacons polling (/api/multiplayer-rooms every 10s)
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    const pollRooms = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/multiplayer-rooms`, { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled && Array.isArray(data?.rooms)) {
+          setMpRooms(
+            (data.rooms as MultiplayerRoomSummary[]).filter(
+              (r) =>
+                r &&
+                typeof r.lat === 'number' &&
+                Number.isFinite(r.lat) &&
+                typeof r.lng === 'number' &&
+                Number.isFinite(r.lng) &&
+                Number(r.player_count || 0) > 0,
+            ),
+          );
+        }
+      } catch {
+        // non-fatal poll failure
+      }
+    };
+    void pollRooms();
+    const id = window.setInterval(() => void pollRooms(), 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [visible]);
 
   // Direct SSE subscription to `/api/expeditions/{id}/stream` for every active expedition!
   useEffect(() => {
@@ -1092,6 +1134,151 @@ export default function ExpeditionsMapLayer({
           )}
         </div>
       )}
+
+      {/* Live Multiplayer Crowd Beacons on the Globe (from /api/multiplayer-rooms) */}
+      {mpRooms.map((room) => {
+        const isHoliday = room.event === 'christmas_eve' || room.event === 'nye';
+        const shortLabel = (room.label || room.room_id)
+          .replace(/\s+NYC$/i, '')
+          .slice(0, 22)
+          .toUpperCase();
+        return (
+          <Marker
+            key={`mp-room-${room.room_id}`}
+            longitude={room.lng}
+            latitude={room.lat}
+            anchor="bottom"
+            offset={[0, -14]}
+            onClick={(ev) => {
+              ev.originalEvent.stopPropagation();
+              setSelected(null);
+              setSelectedRoom(room);
+            }}
+          >
+            <button
+              type="button"
+              data-testid={`multiplayer-crowd-beacon-${room.room_id}`}
+              title={`Join ${room.label || room.room_id} in 3D (${room.player_count} online)`}
+              className={`group relative inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[9.5px] font-bold tracking-wider uppercase shadow-xl cursor-pointer transition-transform hover:scale-105 ${
+                isHoliday
+                  ? 'border-amber-400/85 bg-[#090B14]/95 text-amber-100 shadow-[0_0_20px_rgba(245,158,11,0.45)]'
+                  : 'border-emerald-400/85 bg-[#070B0E]/95 text-emerald-100 shadow-[0_0_20px_rgba(16,185,129,0.45)]'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full animate-pulse ${
+                  isHoliday ? 'bg-amber-400' : 'bg-emerald-400'
+                }`}
+              />
+              <Users className="w-3 h-3 shrink-0" />
+              <span className="whitespace-nowrap">
+                {shortLabel} · {room.player_count} ONLINE
+              </span>
+            </button>
+          </Marker>
+        );
+      })}
+
+      {/* Multiplayer Crowd Beacon Popup */}
+      {selectedRoom && (() => {
+        const ev =
+          selectedRoom.event === 'christmas_eve' || selectedRoom.event === 'nye'
+            ? (selectedRoom.event as DarkMatterHolidayEvent)
+            : undefined;
+        const target: ExpeditionDarkMatterTarget = {
+          expeditionId: '',
+          lat: selectedRoom.lat,
+          lng: selectedRoom.lng,
+          twin: 'aither',
+          agentName: 'Aither',
+          label: selectedRoom.label || selectedRoom.room_id,
+          accentColor: ev === 'nye' ? '#f59e0b' : '#10b981',
+          event: ev,
+          room: selectedRoom.room_id,
+        };
+        const joinUrl = selectedRoom.join_url || buildExpeditionDarkMatterUrl(target, { embed: false });
+        return (
+          <Popup
+            longitude={selectedRoom.lng}
+            latitude={selectedRoom.lat}
+            anchor="bottom"
+            offset={28}
+            closeOnClick={false}
+            onClose={() => setSelectedRoom(null)}
+            className="obsidian-expedition-popup"
+          >
+            <div
+              data-testid="multiplayer-crowd-popup"
+              className="min-w-[250px] max-w-[300px] rounded border border-emerald-400/45 bg-[#0C0E13] p-2.5 text-zinc-100 shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 font-mono text-[9px] font-bold uppercase tracking-wider text-emerald-300">
+                  <Users className="w-3 h-3" />
+                  LIVE 3D ROOM · {selectedRoom.player_count} ONLINE
+                </span>
+                {selectedRoom.event && (
+                  <span className="rounded border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[8.5px] font-bold uppercase text-amber-200">
+                    {selectedRoom.event.replace('_', ' ')}
+                  </span>
+                )}
+              </div>
+              <div className="text-xs font-semibold text-white leading-snug">
+                {selectedRoom.label || selectedRoom.room_id}
+              </div>
+              <div className="font-mono text-[10px] text-zinc-400">
+                Room <span className="text-zinc-200">{selectedRoom.room_id}</span> ·{' '}
+                {selectedRoom.human_count} human{selectedRoom.human_count === 1 ? '' : 's'} ·{' '}
+                {selectedRoom.agent_count} AI companion{selectedRoom.agent_count === 1 ? '' : 's'}
+              </div>
+              <div className="grid grid-cols-1 gap-1.5 pt-0.5">
+                <a
+                  href={joinUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="mp-popup-join-3d-btn"
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded border border-emerald-400/70 bg-emerald-500/20 px-2.5 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-100 hover:bg-emerald-500/32 transition-colors"
+                >
+                  <Sparkles className="w-3 h-3 text-emerald-300" />
+                  Join Room in 3D
+                </a>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openPip(target);
+                      setSelectedRoom(null);
+                    }}
+                    className="inline-flex items-center justify-center gap-1 rounded border border-cyan-400/50 bg-cyan-500/15 px-2 py-1 font-mono text-[9.5px] font-bold uppercase text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+                  >
+                    <Video className="w-3 h-3" />
+                    3D Body Cam
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        void navigator.clipboard?.writeText(joinUrl);
+                      } catch {
+                        /* ignore */
+                      }
+                      setCopiedRoomId(selectedRoom.room_id);
+                      window.setTimeout(() => setCopiedRoomId(''), 2000);
+                    }}
+                    className="inline-flex items-center justify-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-1 font-mono text-[9.5px] font-bold uppercase text-zinc-200 hover:bg-white/10 cursor-pointer"
+                  >
+                    {copiedRoomId === selectedRoom.room_id ? (
+                      <Check className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <Link2 className="w-3 h-3" />
+                    )}
+                    {copiedRoomId === selectedRoom.room_id ? 'Copied' : 'Invite'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </Popup>
+        );
+      })()}
 
       {/* Expedition Marker Popup with DarkMatter 3D Embodiment & Follow Agent (3D) */}
       {selected && (() => {
