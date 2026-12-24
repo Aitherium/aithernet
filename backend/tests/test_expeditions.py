@@ -112,6 +112,23 @@ def test_full_expedition_pipeline_weather_hold_and_seal(tmp_path: Path, monkeypa
         "_run_microsec_field_check",
         lambda stop, exp_id: {"available": True, "risk_score": 12, "severity": "low", "exec_us": 420, "proof_sha256": "abc123"},
     )
+    monkeypatch.setattr(
+        svc,
+        "_collect_visual_eyes",
+        lambda stop: (
+            svc._esri_satellite_urls(float(stop["lat"]), float(stop["lng"])),
+            [
+                {
+                    "source_type": "satellite",
+                    "title": "ESRI World Imagery Satellite Tile (z16)",
+                    "image_url": svc._esri_satellite_urls(float(stop["lat"]), float(stop["lng"]))["tile_url"],
+                    "observation": "Vertical quartz-sandstone cliffs rising steeply above dense forest canopy with linear structural lift shaft.",
+                    "model": "aither-vision",
+                    "verified": True,
+                }
+            ],
+        ),
+    )
     monkeypatch.setattr(svc, "_synthesize_expedition_report", lambda doc: svc._deterministic_report_fallback(doc, engine_label="mock-aitherzeal"))
     monkeypatch.setattr(svc, "_sync_expedition_globe_pins", lambda: {"synced": True, "pin_count": 1})
     monkeypatch.setattr(svc, "_emit_flux_sync", lambda *a, **k: None)
@@ -141,14 +158,24 @@ def test_full_expedition_pipeline_weather_hold_and_seal(tmp_path: Path, monkeypa
     assert doc["stops"][0]["pass_count"] >= 2
     assert any(ev["event_type"] == "weather_hold" for ev in doc["events"])
     assert any(ev["event_type"] == "return_pass" for ev in doc["events"])
+    assert any(ev["event_type"] == "sub_agent_status" for ev in doc["events"])
+    transit_evs = [ev for ev in doc["events"] if ev["event_type"] == "agent_position"]
+    assert len(transit_evs) == 12
+    assert doc["stops"][0]["satellite"]["provider"] == "ESRI World Imagery"
+    assert len(doc["stops"][0]["vision_notes"]) == 1
+    assert doc["stops"][0]["vision_notes"][0]["verified"] is True
 
-    # Verify Markdown, HTML, GeoJSON, and ZIP artifacts
+    # Verify Markdown, HTML, GeoJSON, and ZIP artifacts include Vision Notes
     md = render_expedition_markdown(doc)
     assert "Bailong Elevator" in md
     assert "WEATHER HOLD" in md
+    assert "Visual Eyes & Aither-Vision AI" in md
+    assert "quartz-sandstone cliffs" in md
     html_out = render_expedition_html(doc)
     assert "WEATHER HOLD" in html_out
     assert "Bailong Elevator" in html_out
+    assert "AITHER-VISION AI" in html_out
+    assert "quartz-sandstone cliffs" in html_out
 
     gj = svc.build_expeditions_geojson()
     kinds = {f["properties"]["kind"] for f in gj["features"]}
@@ -159,6 +186,270 @@ def test_full_expedition_pipeline_weather_hold_and_seal(tmp_path: Path, monkeypa
     with zipfile.ZipFile(Path(tmp_path / "exp" / exp_id / "package.zip"), "r") as zf:
         names = set(zf.namelist())
         assert {"REPORT.md", "report.html", "telemetry.geojson", "expedition.json", "MANIFEST.sha256", "awseal.json"} <= names
+        assert "quartz-sandstone cliffs" in zf.read("REPORT.md").decode("utf-8")
         awseal = json.loads(zf.read("awseal.json"))
         assert awseal["payload"]["expedition_id"] == exp_id
         assert awseal["payload"]["merkle_root"] == doc["awseal"]["merkle_root"]
+
+
+def test_world_chunk_overpass_parsing_elevation_and_disk_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHADOWBROKER_EXPEDITIONS_DIR", str(tmp_path / "exp"))
+    svc._WEATHER_CACHE.clear()
+    svc._ANCHOR_ELEV_CACHE.clear()
+
+    overpass_calls = {"n": 0}
+    sample_elements = [
+        {
+            "type": "way",
+            "id": 1001,
+            "tags": {"building": "commercial", "name": "One Times Square", "height": "111 m", "roof:shape": "flat", "building:material": "glass"},
+            "geometry": [
+                {"lat": 40.7564, "lon": -73.9866},
+                {"lat": 40.7564, "lon": -73.9862},
+                {"lat": 40.7567, "lon": -73.9862},
+                {"lat": 40.7567, "lon": -73.9866},
+                {"lat": 40.7564, "lon": -73.9866},
+            ],
+        },
+        {
+            "type": "way",
+            "id": 1002,
+            "tags": {"building": "apartments", "building:levels": "10"},
+            "geometry": [
+                {"lat": 40.7580, "lon": -73.9855},
+                {"lat": 40.7580, "lon": -73.9852},
+                {"lat": 40.7582, "lon": -73.9852},
+                {"lat": 40.7580, "lon": -73.9855},
+            ],
+        },
+        {
+            "type": "way",
+            "id": 2001,
+            "tags": {"highway": "primary", "name": "Broadway", "lanes": "3", "bridge": "yes"},
+            "geometry": [
+                {"lat": 40.7575, "lon": -73.9860},
+                {"lat": 40.7585, "lon": -73.9850},
+            ],
+        },
+        {
+            "type": "way",
+            "id": 3001,
+            "tags": {"waterway": "river", "name": "Canyon Creek", "width": "14"},
+            "geometry": [
+                {"lat": 40.7578, "lon": -73.9858},
+                {"lat": 40.7582, "lon": -73.9854},
+            ],
+        },
+        {
+            "type": "way",
+            "id": 4001,
+            "tags": {"leisure": "park", "name": "Duffy Square"},
+            "geometry": [
+                {"lat": 40.7588, "lon": -73.9852},
+                {"lat": 40.7588, "lon": -73.9850},
+                {"lat": 40.7590, "lon": -73.9850},
+                {"lat": 40.7588, "lon": -73.9852},
+            ],
+        },
+        {
+            "type": "node",
+            "id": 5001,
+            "lat": 40.7580,
+            "lon": -73.9855,
+            "tags": {"name": "Times Square Plaza", "tourism": "attraction"},
+        },
+    ]
+
+    def _mock_overpass(s: float, w: float, n: float, e: float) -> tuple[list[dict[str, Any]], str]:
+        overpass_calls["n"] += 1
+        return sample_elements, "overpass.kumi.systems"
+
+    monkeypatch.setattr(svc, "_fetch_overpass_chunk", _mock_overpass)
+    monkeypatch.setattr(
+        svc,
+        "_fetch_terrain_grid",
+        lambda *a, **k: {
+            "grid_size": 9,
+            "anchor_elevation_m": 16.0,
+            "min_rel_m": -1.0,
+            "max_rel_m": 3.5,
+            "heights_m": [[float(ix - 4) * 0.25 for ix in range(9)] for _ in range(9)],
+        },
+    )
+    monkeypatch.setattr(
+        svc,
+        "_collect_live_weather",
+        lambda lat, lng, force_weather_retry=False: {
+            "available": True,
+            "temp_c": 12.5,
+            "wind_kmh": 9.0,
+            "cloud_cover_pct": 25,
+            "precipitation_mm": 0.0,
+            "weather_code": 1,
+            "condition": "Mainly clear",
+            "is_day": True,
+        },
+    )
+
+    chunk = svc.get_world_chunk(lat=40.7580, lng=-73.9855, cx=0, cz=0, chunk_m=240)
+    assert chunk["ok"] is True
+    assert chunk["cached"] is False
+    assert chunk["source"] == "overpass.kumi.systems"
+    assert chunk["chunk"] == {"cx": 0, "cz": 0, "chunk_m": 240, "x_min": -120.0, "x_max": 120.0, "z_min": -120.0, "z_max": 120.0}
+    assert chunk["counts"] == {"buildings": 2, "roads": 1, "water": 1, "parks": 1, "pois": 1}
+    assert chunk["buildings"][0]["height_m"] == 111.0
+    assert chunk["buildings"][1]["height_m"] == 32.0  # 10 levels * 3.2m
+    assert chunk["roads"][0]["bridge"] is True
+    assert chunk["roads"][0]["width_m"] == 10.2  # 3 lanes * 3.4m
+    assert chunk["terrain"]["grid_size"] == 9
+    assert len(chunk["terrain"]["heights_m"]) == 9
+    assert chunk["weather"]["condition"] == "Mainly clear"
+
+    # Second call hits disk cache without calling Overpass again
+    chunk2 = svc.get_world_chunk(lat=40.7580, lng=-73.9855, cx=0, cz=0, chunk_m=240)
+    assert chunk2["cached"] is True
+    assert overpass_calls["n"] == 1
+
+
+def test_steer_ask_cancel_and_crash_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHADOWBROKER_EXPEDITIONS_DIR", str(tmp_path / "exp"))
+
+    # Create a realistic completed expedition document directly on disk
+    exp_id = "exp-test-steer-qa"
+    doc: dict[str, Any] = {
+        "expedition_id": exp_id,
+        "title": "Expedition: Setenil de las Bodegas",
+        "destination_label": "Setenil de las Bodegas, Spain",
+        "mission_brief": "Inspect cliff-roofed streets.",
+        "agent_persona": "iris",
+        "agent_name": "Iris",
+        "agent_color": "#10b981",
+        "focus": "impossible_places",
+        "status": "completed",
+        "phase": "delivered",
+        "progress_pct": 100,
+        "created_at": "2026-12-24T09:00:00Z",
+        "updated_at": "2026-12-24T09:05:00Z",
+        "completed_at": "2026-12-24T09:05:00Z",
+        "origin": dict(svc._ORIGIN_HQ),
+        "current_position": {"lat": 36.8639, "lng": -5.1783, "mode": "delivered"},
+        "stops": [
+            {
+                "query": "Setenil de las Bodegas, Spain",
+                "display_name": "Setenil de las Bodegas, Cadiz, Spain",
+                "lat": 36.8639,
+                "lng": -5.1783,
+                "country": "Spain",
+                "status": "completed",
+                "weather": {"available": True, "condition": "Clear sky", "temp_c": 19.0, "cloud_cover_pct": 5},
+                "sensors": {"counts": {"commercial_flights": 2, "cctv": 1, "satellites": 4}, "total_capacity_mw": 0.0},
+                "landmarks": [{"name": "Calle Cuevas del Sol", "category": "cliff", "dist_km": 0.1}],
+                "wikipedia": [],
+                "web_intel": [],
+                "photos": [],
+                "vision_notes": [{"source_type": "satellite", "title": "ESRI z16", "observation": "Whitewashed village tucked into a deep river gorge.", "model": "aither-vision", "verified": True}],
+            }
+        ],
+        "events": [],
+        "report": {"headline": "Field Report: Setenil", "field_verdict": "IMPOSSIBLE PLACE VERIFIED"},
+        "steering_directives": [],
+        "qa_history": [],
+    }
+    svc._save_expedition_doc(doc)
+
+    # 1) Test steering + targeted AitherSearch probe
+    monkeypatch.setattr(
+        svc,
+        "_collect_aither_search",
+        lambda q, focus: (
+            [{"title": "Basalt Gorge Geology", "url": "https://example.test/setenil-rock", "snippet": "Trejo River eroded overhanging conglomerate rock.", "source": "AitherSearch"}],
+            [],
+        ),
+    )
+    steer_res = svc.steer_expedition(exp_id, "Check rock overhang stability and Trejo river flood risk")
+    assert steer_res["ok"] is True
+    assert len(steer_res["directive"]["probe_results"]) == 1
+    reloaded = svc.get_expedition(exp_id)
+    assert reloaded is not None
+    assert len(reloaded["steering_directives"]) == 1
+    assert any(ev["event_type"] == "steered" for ev in reloaded["events"])
+    assert any(w["url"] == "https://example.test/setenil-rock" for w in reloaded["stops"][0]["web_intel"])
+
+    # 2) Test grounded follow-up Q&A (fallback deterministic path when microscheduler unreachable)
+    monkeypatch.setenv("AITHER_MICROSCHEDULER_URL", "http://127.0.0.1:1")
+    ask_res = svc.ask_expedition(exp_id, "What landmarks and weather were observed?")
+    assert ask_res["ok"] is True
+    assert "Calle Cuevas del Sol" in ask_res["qa"]["answer"]
+    assert "Clear sky" in ask_res["qa"]["answer"]
+    assert ask_res["qa_count"] == 1
+    reloaded2 = svc.get_expedition(exp_id)
+    assert reloaded2 is not None
+    assert len(reloaded2["qa_history"]) == 1
+    assert "Calle Cuevas del Sol" in render_expedition_markdown(reloaded2)
+    assert "GROUNDED FIELD Q&amp;A" in render_expedition_html(reloaded2)
+
+    # 3) Test crash recovery: orphaned (>10m) running expedition -> interrupted; fresh running stays running
+    old_doc = dict(doc)
+    old_doc["expedition_id"] = "exp-orphan-old"
+    old_doc["status"] = "running"
+    old_doc["phase"] = "ground_recon"
+    old_doc["created_at"] = "2020-01-01T00:00:00Z"
+    old_doc["updated_at"] = "2020-01-01T00:00:00Z"
+    svc._save_expedition_doc(old_doc)
+
+    fresh_doc = dict(doc)
+    fresh_doc["expedition_id"] = "exp-active-fresh"
+    fresh_doc["status"] = "running"
+    fresh_doc["phase"] = "transit"
+    fresh_doc["created_at"] = svc._utc_iso()
+    fresh_doc["updated_at"] = svc._utc_iso()
+    svc._save_expedition_doc(fresh_doc)
+
+    recovered = svc.recover_orphaned_expeditions(max_age_minutes=10)
+    assert recovered == 1
+    assert svc.get_expedition("exp-orphan-old")["status"] == "interrupted"
+    assert svc.get_expedition("exp-active-fresh")["status"] == "running"
+
+    # 4) Test clean cancellation of active expedition
+    cancel_res = svc.cancel_expedition("exp-active-fresh")
+    assert cancel_res["ok"] is True
+    assert cancel_res["status"] == "cancelled"
+    assert svc.get_expedition("exp-active-fresh")["status"] == "cancelled"
+
+    # 5) Test expedition-anchored world-chunk resolution
+    monkeypatch.setattr(svc, "get_world_chunk", lambda **kw: {"ok": True, "anchor": {"lat": kw["lat"], "lng": kw["lng"]}, "counts": {"buildings": 3}})
+    exp_chunk = svc.get_expedition_world_chunk(exp_id, cx=1, cz=-1, chunk_m=240)
+    assert exp_chunk is not None
+    assert exp_chunk["expedition_id"] == exp_id
+    assert exp_chunk["anchor"]["lat"] == 36.8639
+    assert exp_chunk["agent_persona"] == "iris"
+
+
+def test_visual_eyes_and_graceful_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop = {
+        "query": "Times Square, New York",
+        "display_name": "Times Square, Manhattan, New York",
+        "lat": 40.7580,
+        "lng": -73.9855,
+        "sensors": {"nearest_cctv": [{"name": "Broadway Cam", "url": "https://example.test/cam.jpg"}]},
+        "photos": [{"title": "Times Square Neon", "thumb_url": "https://example.test/ts.jpg"}],
+    }
+    monkeypatch.setattr(svc, "_fetch_image_as_data_url", lambda url, **kw: "data:image/jpeg;base64,/9j/4AAQ")
+    monkeypatch.setattr(
+        svc,
+        "_analyze_image_with_aither_vision",
+        lambda data_url, prompt: ("Dense midtown Manhattan street grid with high-rise towers.", "aither-vision"),
+    )
+    sat, notes = svc._collect_visual_eyes(stop)
+    assert "server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/16/" in sat["tile_url"]
+    assert len(notes) == 3
+    assert all(n["verified"] is True for n in notes)
+    assert {n["source_type"] for n in notes} == {"satellite", "cctv", "photo"}
+
+    # Fallback when vision model fails
+    monkeypatch.setattr(svc, "_analyze_image_with_aither_vision", lambda data_url, prompt: (None, "aither-vision"))
+    sat2, notes2 = svc._collect_visual_eyes(stop)
+    assert sat2["tile_url"] == sat["tile_url"]
+    assert len(notes2) == 1
+    assert notes2[0]["verified"] is False
+    assert notes2[0]["model"] == "fallback"

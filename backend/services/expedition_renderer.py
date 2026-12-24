@@ -182,6 +182,46 @@ def render_expedition_markdown(exp: dict[str, Any]) -> str:
                 lines.append(f"- {cap} ({src}): {ph.get('url', '')}")
             lines.append("")
 
+        satellite = stop.get("satellite") or {}
+        vision_notes = stop.get("vision_notes") or []
+        if satellite.get("tile_url") or vision_notes:
+            lines.append("### Visual Eyes & Aither-Vision AI Observations")
+            lines.append("")
+            if satellite.get("tile_url"):
+                lines.append(
+                    f"- **ESRI World Imagery Satellite Tile (z{satellite.get('zoom', 16)}):** "
+                    f"[View Satellite Tile]({satellite.get('tile_url')})"
+                )
+            for vn in vision_notes[:6]:
+                src_type = str(vn.get("source_type") or "visual").upper()
+                v_tag = "verified" if vn.get("verified") else "fallback"
+                lines.append(
+                    f"- **[{src_type}] {vn.get('title', 'Visual Frame')}** "
+                    f"*({vn.get('model', 'aither-vision')}, {v_tag})* — {vn.get('observation', '')}"
+                )
+            lines.append("")
+
+    steers = exp.get("steering_directives") or []
+    if steers:
+        lines.append("## Operator Steering Directives")
+        lines.append("")
+        for sd in steers:
+            lines.append(f"- `{sd.get('ts', '')}` — **{sd.get('instruction', '')}**")
+        lines.append("")
+
+    qa_hist = exp.get("qa_history") or []
+    if qa_hist:
+        lines.append("## Grounded Field Q&A")
+        lines.append("")
+        for qa in qa_hist:
+            lines.append(f"### Q: {qa.get('question', '')}")
+            lines.append("")
+            lines.append(str(qa.get("answer", "")))
+            cites = ", ".join(str(c) for c in (qa.get("citations") or []))
+            if cites:
+                lines.append(f"\n*Model: `{qa.get('model', 'aitherzeal-35b')}` · Sources: {cites}*")
+            lines.append("")
+
     highlights = report.get("field_highlights") or []
     if highlights:
         lines.append("## Key Findings")
@@ -321,6 +361,41 @@ def render_expedition_html(exp: dict[str, Any], *, public_base_url: str = "") ->
             f"<div class='snip'>{_esc((item.get('snippet') or '')[:200])}</div></li>"
             for item in (st.get("web_intel") or [])[:5]
         )
+        sat = st.get("satellite") or {}
+        v_notes = st.get("vision_notes") or []
+        vision_cards: list[str] = []
+        for vn in v_notes[:4]:
+            v_img = vn.get("image_url") or ""
+            v_thumb = (
+                f"<a href='{_esc(v_img)}' target='_blank' rel='noopener noreferrer'>"
+                f"<img class='vision-thumb' src='{_esc(v_img)}' alt='{_esc(vn.get('title') or 'Visual')}' loading='lazy' /></a>"
+                if v_img
+                else ""
+            )
+            v_state = "VERIFIED" if vn.get("verified") else "STAGED"
+            vision_cards.append(
+                f"<div class='vision-card'>{v_thumb}"
+                f"<div class='vision-body'>"
+                f"<div class='vision-head'><span class='badge'>{_esc(str(vn.get('source_type') or 'VISION').upper())}</span>"
+                f"<span class='mono-chip'>{_esc(vn.get('model') or 'aither-vision')} · {v_state}</span></div>"
+                f"<div class='finding-title'>{_esc(vn.get('title') or 'Visual Frame')}</div>"
+                f"<div class='finding-detail'>{_esc(vn.get('observation') or '')}</div>"
+                f"</div></div>"
+            )
+        sat_link_html = ""
+        if sat.get("tile_url"):
+            sat_link_html = (
+                f"<div style='margin-bottom:8px;font-family:JetBrains Mono,monospace;font-size:11px;color:var(--muted)'>"
+                f"ESRI World Imagery z{int(sat.get('zoom') or 16)} · "
+                f"<a style='color:var(--cyan)' href='{_esc(sat.get('tile_url'))}' target='_blank' rel='noopener noreferrer'>Open Satellite Tile</a>"
+                f"</div>"
+            )
+        vision_block = (
+            f"<div class='subhead' style='margin-top:14px'>VISUAL EYES · SATELLITE &amp; AITHER-VISION AI</div>"
+            f"{sat_link_html}<div class='vision-grid'>{''.join(vision_cards)}</div>"
+            if (vision_cards or sat_link_html)
+            else ""
+        )
         stops_html += f"""
         <section class="panel stop-panel">
           <div class="stop-header">
@@ -355,6 +430,7 @@ def render_expedition_html(exp: dict[str, Any], *, public_base_url: str = "") ->
               <ul class="clean-list">{cctv_rows}</ul>
             </div>
           </div>
+          {vision_block}
           {f"<div class='subhead' style='margin-top:14px'>WEB & EYEWITNESS SOURCES</div><ul class='source-list'>{web_rows}</ul>" if web_rows else ""}
         </section>
         """
@@ -373,6 +449,31 @@ def render_expedition_html(exp: dict[str, Any], *, public_base_url: str = "") ->
           <audio controls preload="none" src="{api_prefix}/audio" style="width:100%;margin-top:8px;"></audio>
         </section>"""
         if has_audio
+        else ""
+    )
+
+    steer_items = "".join(
+        f"<div class='finding'><span class='badge'>STEER</span><div>"
+        f"<div class='finding-title'>{_esc(sd.get('instruction') or '')}</div>"
+        f"<div class='finding-src'>{_esc(sd.get('ts') or '')} · {len(sd.get('probe_results') or [])} targeted probe hits</div>"
+        f"</div></div>"
+        for sd in (exp.get("steering_directives") or [])
+    )
+    steer_block = (
+        f"<section class='panel'><div class='panel-title'>OPERATOR STEERING DIRECTIVES</div>{steer_items}</section>"
+        if steer_items
+        else ""
+    )
+
+    qa_items = "".join(
+        f"<div class='chapter'><h3>Q: {_esc(qa.get('question') or '')}</h3>"
+        f"<p>{_esc(qa.get('answer') or '')}</p>"
+        f"<div class='finding-src'>Model: {_esc(qa.get('model') or 'aitherzeal-35b')} · Sources: {_esc(', '.join(qa.get('citations') or []))}</div></div>"
+        for qa in (exp.get("qa_history") or [])
+    )
+    qa_block = (
+        f"<section class='panel'><div class='panel-title'>GROUNDED FIELD Q&amp;A</div>{qa_items}</section>"
+        if qa_items
         else ""
     )
 
@@ -524,6 +625,11 @@ def render_expedition_html(exp: dict[str, Any], *, public_base_url: str = "") ->
     .source-list a {{ color: var(--cyan); text-decoration: none; font-weight: 500; }}
     .source-list a:hover {{ text-decoration: underline; }}
     .snip {{ font-size: 12px; color: var(--muted); margin-top: 2px; }}
+    .vision-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; }}
+    .vision-card {{ display: flex; gap: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #07080B; }}
+    .vision-thumb {{ width: 92px; height: 92px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); flex-shrink: 0; }}
+    .vision-body {{ flex: 1; min-width: 0; }}
+    .vision-head {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 5px; }}
     .log-box {{ max-height: 280px; overflow-y: auto; font-family: 'JetBrains Mono', monospace; font-size: 11px; }}
     .log-row {{ display: grid; grid-template-columns: 155px 120px 44px 1fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }}
     .log-ts {{ color: var(--muted); }}
@@ -590,6 +696,10 @@ def render_expedition_html(exp: dict[str, Any], *, public_base_url: str = "") ->
     {f"<section class='panel'><div class='panel-title'>KEY VERIFIED FINDINGS</div>{highlights_html}</section>" if highlights_html else ""}
 
     {stops_html}
+
+    {steer_block}
+
+    {qa_block}
 
     <section class="panel">
       <div class="panel-title">AGENT CHRONOLOGICAL TELEMETRY LOG ({len(events)} EVENTS)</div>

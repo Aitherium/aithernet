@@ -43,6 +43,25 @@ logger = logging.getLogger("services.expedition_service")
 _LOCK = threading.RLock()
 _SUBSCRIBERS_LOCK = threading.RLock()
 _SUBSCRIBERS: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = {}
+_CHUNK_LOCK = threading.RLock()
+_CHUNK_INFLIGHT: dict[str, threading.Lock] = {}
+_WEATHER_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_WEATHER_INFLIGHT: dict[str, threading.Lock] = {}
+_ANCHOR_ELEV_CACHE: dict[str, tuple[float, float]] = {}
+_ELEV_SEM = threading.Semaphore(2)
+_OVERPASS_SEM = threading.Semaphore(3)
+_CANCEL_LOCK = threading.RLock()
+_CANCEL_FLAGS: set[str] = set()
+
+_OVERPASS_MIRRORS: tuple[str, ...] = (
+    "https://overpass.openstreetmap.fr/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
+_OSM_MAP_API_URL = "https://api.openstreetmap.org/api/0.6/map.json"
+_CHUNK_CACHE_TTL_S = 86400.0
+_WEATHER_CACHE_TTL_S = 600.0
+_ORPHAN_MAX_AGE_MIN = 10
 
 _EXPEDITIONS_DIR_NAME = "expeditions"
 _GLOBE_LAYER_NAME = "World Agent Expeditions"
@@ -464,11 +483,55 @@ def _enqueue_nowait(q: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -> N
         pass
 
 
+def _is_cancelled(expedition_id: str) -> bool:
+    with _CANCEL_LOCK:
+        if expedition_id in _CANCEL_FLAGS:
+            return True
+    disk = get_expedition(expedition_id)
+    if disk and (disk.get("cancel_requested") or disk.get("status") == "cancelled"):
+        with _CANCEL_LOCK:
+            _CANCEL_FLAGS.add(expedition_id)
+        return True
+    return False
+
+
+def _merge_external_doc_updates(doc: dict[str, Any]) -> None:
+    """Preserve concurrently written steering_directives, qa_history, and cancel flags from disk."""
+    exp_id = str(doc.get("expedition_id") or "")
+    if not exp_id:
+        return
+    disk = get_expedition(exp_id)
+    if not disk:
+        return
+    # Merge steering directives by id
+    disk_steers = disk.get("steering_directives") or []
+    cur_steers = doc.setdefault("steering_directives", [])
+    seen_s = {s.get("id") for s in cur_steers if isinstance(s, dict) and s.get("id")}
+    for s in disk_steers:
+        if isinstance(s, dict) and s.get("id") and s.get("id") not in seen_s:
+            cur_steers.append(s)
+            seen_s.add(s.get("id"))
+    # Merge Q&A history by id
+    disk_qa = disk.get("qa_history") or []
+    cur_qa = doc.setdefault("qa_history", [])
+    seen_q = {q.get("id") for q in cur_qa if isinstance(q, dict) and q.get("id")}
+    for q in disk_qa:
+        if isinstance(q, dict) and q.get("id") and q.get("id") not in seen_q:
+            cur_qa.append(q)
+            seen_q.add(q.get("id"))
+    with _CANCEL_LOCK:
+        is_flagged_cancel = exp_id in _CANCEL_FLAGS
+    if is_flagged_cancel and disk.get("cancel_requested"):
+        doc["cancel_requested"] = True
+
+
 def _save_expedition_doc(doc: dict[str, Any]) -> None:
     exp_id = str(doc["expedition_id"])
     exp_dir = _data_root() / exp_id
     exp_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(exp_dir / "expedition.json", doc)
+    with _LOCK:
+        _merge_external_doc_updates(doc)
+        _atomic_write_json(exp_dir / "expedition.json", doc)
 
     # Compact index summary for fast listing and GeoJSON
     stops = doc.get("stops") or []
@@ -516,6 +579,9 @@ def _save_expedition_doc(doc: dict[str, Any]) -> None:
         "overall_wonder": (report.get("scores") or {}).get("overall_wonder"),
         "merkle_root": (doc.get("awseal") or {}).get("merkle_root") or "",
         "key_id": (doc.get("awseal") or {}).get("key_id") or "",
+        "steering_count": len(doc.get("steering_directives") or []),
+        "qa_count": len(doc.get("qa_history") or []),
+        "vision_notes_count": sum(len(s.get("vision_notes") or []) for s in stops),
         "error": doc.get("error") or "",
     }
     with _LOCK:
@@ -1035,39 +1101,41 @@ def _collect_osm_landmarks(lat: float, lng: float, radius_m: int = 8000) -> list
 out 20;
 """
     seen: set[str] = set()
-    try:
-        with httpx.Client(
-            timeout=9.0,
-            headers={"User-Agent": "AitherNet-ShadowBroker-Expedition/1.0"},
-        ) as client:
-            r = client.post("https://overpass-api.de/api/interpreter", data={"data": q})
-            if r.status_code == 200:
-                for el in (r.json().get("elements") or []):
-                    tags = el.get("tags") or {}
-                    name = str(tags.get("name:en") or tags.get("name") or "").strip()
-                    if not name or name.lower() in seen:
-                        continue
-                    seen.add(name.lower())
-                    c_lat = el.get("lat") if el.get("lat") is not None else (el.get("center") or {}).get("lat")
-                    c_lng = el.get("lon") if el.get("lon") is not None else (el.get("center") or {}).get("lon")
-                    dist_km = _haversine_km(lat, lng, float(c_lat), float(c_lng)) if c_lat is not None and c_lng is not None else None
-                    cat = (
-                        tags.get("man_made")
-                        or tags.get("historic")
-                        or tags.get("natural")
-                        or tags.get("tourism")
-                        or tags.get("building")
-                        or "landmark"
-                    )
-                    landmarks.append({
-                        "name": name[:100],
-                        "category": str(cat),
-                        "lat": round(float(c_lat), 5) if c_lat is not None else None,
-                        "lng": round(float(c_lng), 5) if c_lng is not None else None,
-                        "dist_km": round(dist_km, 2) if dist_km is not None else None,
-                    })
-    except Exception as exc:
-        logger.debug("OSM Overpass recon partial for %.4f,%.4f: %s", lat, lng, exc)
+    for mirror in _OVERPASS_MIRRORS:
+        try:
+            with httpx.Client(
+                timeout=8.0,
+                headers={"User-Agent": "AitherNet-ShadowBroker-Expedition/1.0"},
+            ) as client:
+                r = client.post(mirror, data={"data": q})
+                if r.status_code == 200:
+                    for el in (r.json().get("elements") or []):
+                        tags = el.get("tags") or {}
+                        name = str(tags.get("name:en") or tags.get("name") or "").strip()
+                        if not name or name.lower() in seen:
+                            continue
+                        seen.add(name.lower())
+                        c_lat = el.get("lat") if el.get("lat") is not None else (el.get("center") or {}).get("lat")
+                        c_lng = el.get("lon") if el.get("lon") is not None else (el.get("center") or {}).get("lon")
+                        dist_km = _haversine_km(lat, lng, float(c_lat), float(c_lng)) if c_lat is not None and c_lng is not None else None
+                        cat = (
+                            tags.get("man_made")
+                            or tags.get("historic")
+                            or tags.get("natural")
+                            or tags.get("tourism")
+                            or tags.get("building")
+                            or "landmark"
+                        )
+                        landmarks.append({
+                            "name": name[:100],
+                            "category": str(cat),
+                            "lat": round(float(c_lat), 5) if c_lat is not None else None,
+                            "lng": round(float(c_lng), 5) if c_lng is not None else None,
+                            "dist_km": round(dist_km, 2) if dist_km is not None else None,
+                        })
+                    break
+        except Exception as exc:
+            logger.debug("OSM Overpass recon mirror %s partial for %.4f,%.4f: %s", mirror, lat, lng, exc)
 
     landmarks.sort(key=lambda x: x["dist_km"] if x.get("dist_km") is not None else 9999.0)
     return landmarks[:14]
@@ -1163,6 +1231,955 @@ def _run_microsec_field_check(stop: dict[str, Any], exp_id: str) -> dict[str, An
         }
     except Exception as exc:
         return {"available": False, "note": str(exc)[:140]}
+
+
+# ---------------------------------------------------------------------------
+# Visual Eyes: ESRI World Imagery Satellite Tiles + Sovereign aither-vision AI
+# ---------------------------------------------------------------------------
+
+def _esri_satellite_urls(lat: float, lng: float) -> dict[str, Any]:
+    """Compute exact ESRI World Imagery Web Mercator satellite tile URLs (z16 detail & z14 wide)."""
+    clamped_lat = max(-85.0511, min(85.0511, float(lat)))
+    lat_rad = math.radians(clamped_lat)
+
+    def _tile_xy(zoom: int) -> tuple[int, int]:
+        n = 1 << zoom
+        x = int((float(lng) + 180.0) / 360.0 * n) % n
+        y_float = (1.0 - math.log(math.tan(lat_rad) + 1.0 / math.cos(lat_rad)) / math.pi) / 2.0 * n
+        y = max(0, min(n - 1, int(y_float)))
+        return x, y
+
+    x16, y16 = _tile_xy(16)
+    x14, y14 = _tile_xy(14)
+    base = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile"
+    return {
+        "provider": "ESRI World Imagery",
+        "zoom": 16,
+        "x": x16,
+        "y": y16,
+        "tile_url": f"{base}/16/{y16}/{x16}",
+        "wide_url": f"{base}/14/{y14}/{x14}",
+    }
+
+
+def _fetch_image_as_data_url(url: str, *, max_bytes: int = 650_000, timeout: float = 6.5) -> str | None:
+    if not url or not url.startswith(("http://", "https://")):
+        return None
+    try:
+        headers = {"User-Agent": "AitherNet-ShadowBroker-Expedition/1.0 (https://aithernet.aitherium.com)"}
+        with httpx.Client(timeout=timeout, headers=headers, follow_redirects=True, verify=False) as client:
+            r = client.get(url)
+            if r.status_code != 200:
+                return None
+            ctype = str(r.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if not ctype.startswith("image/") or "svg" in ctype or "gif" in ctype:
+                return None
+            raw = r.content
+            if len(raw) < 512 or len(raw) > max_bytes:
+                return None
+            b64 = base64.b64encode(raw).decode("ascii")
+            return f"data:{ctype};base64,{b64}"
+    except Exception as exc:
+        logger.debug("Visual image fetch skipped for %s: %s", url[:80], exc)
+        return None
+
+
+def _strip_think_blocks(text: str) -> str:
+    cleaned = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _analyze_image_with_aither_vision(data_url: str, prompt_text: str) -> tuple[str | None, str]:
+    """Call sovereign local aither-vision via MicroScheduler with X-Priority: critical."""
+    micro_url = os.environ.get("AITHER_MICROSCHEDULER_URL", "https://aitheros-microscheduler:8150").strip().rstrip("/")
+    vision_model = os.environ.get("SHADOWBROKER_EXPEDITION_VISION_MODEL", "aither-vision").strip() or "aither-vision"
+    try:
+        with httpx.Client(timeout=22.0, verify=False) as client:
+            r = client.post(
+                f"{micro_url}/v1/chat/completions",
+                headers={
+                    "X-Priority": "critical",
+                    "X-Caller-Priority": "0",
+                },
+                json={
+                    "model": vision_model,
+                    "priority": "interactive",
+                    "temperature": 0.2,
+                    "max_tokens": 180,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt_text},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        }
+                    ],
+                },
+            )
+            if r.status_code == 200:
+                body = r.json()
+                content = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                cleaned = _strip_think_blocks(content)
+                if cleaned:
+                    served = str((body.get("aither_route") or {}).get("requested") or vision_model)
+                    return cleaned[:480], served
+    except Exception as exc:
+        logger.debug("aither-vision inference fallback: %s", exc)
+    return None, vision_model
+
+
+def _collect_visual_eyes(stop: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Capture ESRI World Imagery tile + CCTV/photo frames and analyze via sovereign aither-vision."""
+    lat = float(stop.get("lat") or 0.0)
+    lng = float(stop.get("lng") or 0.0)
+    place_label = str(stop.get("display_name") or stop.get("query") or f"{lat:.4f}, {lng:.4f}")
+    satellite = _esri_satellite_urls(lat, lng)
+
+    candidates: list[dict[str, str]] = [
+        {
+            "source_type": "satellite",
+            "title": f"ESRI World Imagery Satellite Tile (z16 · {lat:.4f}, {lng:.4f})",
+            "image_url": satellite["tile_url"],
+            "prompt": (
+                f"You are an autonomous reconnaissance visual scout inspecting a zoom-16 aerial satellite tile "
+                f"centered on {place_label}. In 1-2 crisp factual sentences, describe only what is directly visible: "
+                "terrain/relief, built density/roads/structures, vegetation/water, and any human-vs-nature features."
+            ),
+        }
+    ]
+
+    # Add up to 1 live CCTV image URL if available
+    nearest_cctv = ((stop.get("sensors") or {}).get("nearest_cctv") or [])
+    for cam in nearest_cctv[:3]:
+        u = str(cam.get("url") or "").strip()
+        if u.startswith("http") and not any(bad in u.lower() for bad in (".m3u8", ".mp4", "youtube.com", "youtu.be")):
+            candidates.append({
+                "source_type": "cctv",
+                "title": f"Live CCTV: {str(cam.get('name') or 'Public Camera')[:70]}",
+                "image_url": u,
+                "prompt": (
+                    f"Inspect this live public camera frame near {place_label}. In 1-2 crisp factual sentences, "
+                    "describe visible weather, lighting/visibility, roadway or terrain conditions, and structures."
+                ),
+            })
+            break
+
+    # Add up to 2 top captured photos (thumb_url preferred for speed)
+    for ph in (stop.get("photos") or [])[:4]:
+        if len(candidates) >= 3:
+            break
+        u = str(ph.get("thumb_url") or ph.get("url") or "").strip()
+        if u.startswith("http"):
+            candidates.append({
+                "source_type": "photo",
+                "title": str(ph.get("title") or "Captured Field Photo")[:80],
+                "image_url": u,
+                "prompt": (
+                    f"Inspect this field photograph of {place_label}. In 1-2 crisp factual sentences, "
+                    "describe the visible architecture, engineering features, and surrounding natural landscape."
+                ),
+            })
+
+    vision_notes: list[dict[str, Any]] = []
+    for cand in candidates[:3]:
+        data_url = _fetch_image_as_data_url(cand["image_url"])
+        if not data_url:
+            continue
+        obs, model_name = _analyze_image_with_aither_vision(data_url, cand["prompt"])
+        if obs:
+            vision_notes.append({
+                "source_type": cand["source_type"],
+                "title": cand["title"],
+                "image_url": cand["image_url"],
+                "observation": obs,
+                "model": model_name,
+                "verified": True,
+            })
+
+    if not vision_notes:
+        vision_notes.append({
+            "source_type": "satellite",
+            "title": f"ESRI World Imagery Satellite Tile (z16 · {lat:.4f}, {lng:.4f})",
+            "image_url": satellite["tile_url"],
+            "observation": (
+                f"ESRI World Imagery z16 orbital tile staged at ({lat:.4f}, {lng:.4f}); "
+                "local aither-vision inference unavailable or image fetch timed out."
+            ),
+            "model": "fallback",
+            "verified": False,
+        })
+
+    return satellite, vision_notes
+
+
+# ---------------------------------------------------------------------------
+# Real-World Procedural Chunk API for DarkMatter 3D Streaming
+# ---------------------------------------------------------------------------
+
+def _chunks_dir() -> Path:
+    d = _data_root() / "chunks"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _local_meters_factors(anchor_lat: float) -> tuple[float, float]:
+    m_lat = 111320.0
+    m_lng = 111320.0 * max(0.05, math.cos(math.radians(float(anchor_lat))))
+    return m_lat, m_lng
+
+
+def _latlng_to_local(
+    lat: float,
+    lng: float,
+    anchor_lat: float,
+    anchor_lng: float,
+    m_lat: float,
+    m_lng: float,
+) -> list[float]:
+    x = round((float(lng) - anchor_lng) * m_lng, 2)
+    z = round(-(float(lat) - anchor_lat) * m_lat, 2)
+    return [x, z]
+
+
+def _parse_numeric_meters(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    txt = str(raw).strip().lower()
+    if not txt:
+        return None
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(m|meters|metres|ft|feet|')?$", txt)
+    if not m:
+        m2 = re.search(r"([0-9]+(?:\.[0-9]+)?)", txt)
+        if not m2:
+            return None
+        val = float(m2.group(1))
+        unit = "ft" if ("ft" in txt or "'" in txt) else "m"
+    else:
+        val = float(m.group(1))
+        unit = m.group(2) or "m"
+    if unit in ("ft", "feet", "'"):
+        val *= 0.3048
+    return val
+
+
+def _estimate_building_height(tags: dict[str, Any], osm_id: str) -> tuple[float, float, int | None]:
+    levels: int | None = None
+    raw_levels = tags.get("building:levels")
+    if raw_levels is not None:
+        m_lvl = re.search(r"([0-9]+(?:\.[0-9]+)?)", str(raw_levels))
+        if m_lvl:
+            try:
+                levels = max(1, min(200, int(round(float(m_lvl.group(1))))))
+            except ValueError:
+                levels = None
+
+    height_m = _parse_numeric_meters(tags.get("height") or tags.get("building:height"))
+    if height_m is not None:
+        height_m = max(2.5, min(850.0, height_m))
+    elif levels is not None:
+        roof_lvls = _parse_numeric_meters(tags.get("roof:levels")) or 0.0
+        height_m = max(3.2, min(850.0, levels * 3.2 + roof_lvls * 2.2))
+    else:
+        btype = str(tags.get("building") or "yes").lower()
+        defaults = {
+            "skyscraper": 68.0,
+            "tower": 54.0,
+            "commercial": 22.0,
+            "office": 24.0,
+            "hotel": 24.0,
+            "hospital": 20.0,
+            "university": 18.0,
+            "apartments": 16.0,
+            "dormitory": 15.0,
+            "residential": 13.0,
+            "church": 22.0,
+            "cathedral": 32.0,
+            "temple": 18.0,
+            "mosque": 20.0,
+            "civic": 18.0,
+            "public": 16.0,
+            "museum": 18.0,
+            "train_station": 16.0,
+            "industrial": 10.5,
+            "warehouse": 10.0,
+            "retail": 10.0,
+            "supermarket": 8.5,
+            "school": 11.0,
+            "house": 7.5,
+            "detached": 7.5,
+            "semidetached_house": 7.5,
+            "terrace": 8.5,
+            "bungalow": 5.5,
+            "villa": 8.0,
+            "cabin": 5.0,
+            "hut": 4.2,
+            "garage": 3.8,
+            "garages": 3.8,
+            "shed": 3.5,
+            "kiosk": 3.6,
+            "roof": 4.5,
+            "greenhouse": 4.2,
+        }
+        if btype in defaults:
+            height_m = defaults[btype]
+        else:
+            # Deterministic organic urban variation for untagged building=yes footprints
+            h_hash = int(hashlib.md5(osm_id.encode("ascii", errors="ignore")).hexdigest()[:6], 16)
+            height_m = 9.0 + (h_hash % 7) * 1.8
+
+    min_h = _parse_numeric_meters(tags.get("min_height") or tags.get("building:min_height"))
+    if min_h is None and tags.get("building:min_level") is not None:
+        ml = _parse_numeric_meters(tags.get("building:min_level"))
+        if ml is not None:
+            min_h = ml * 3.2
+    min_height_m = max(0.0, min(height_m - 1.0, float(min_h or 0.0)))
+    return round(height_m, 2), round(min_height_m, 2), levels
+
+
+def _estimate_road_dims(tags: dict[str, Any], highway: str) -> tuple[float, int]:
+    hw = str(highway or "residential").lower()
+    defaults: dict[str, tuple[float, int]] = {
+        "motorway": (14.0, 4),
+        "motorway_link": (9.0, 2),
+        "trunk": (12.0, 3),
+        "trunk_link": (8.5, 2),
+        "primary": (10.5, 3),
+        "primary_link": (7.5, 2),
+        "secondary": (9.0, 2),
+        "secondary_link": (7.0, 2),
+        "tertiary": (7.5, 2),
+        "tertiary_link": (6.5, 1),
+        "residential": (6.5, 2),
+        "unclassified": (6.2, 2),
+        "living_street": (5.5, 1),
+        "service": (4.2, 1),
+        "track": (3.4, 1),
+        "pedestrian": (5.0, 1),
+        "footway": (2.2, 1),
+        "cycleway": (2.4, 1),
+        "path": (1.8, 1),
+        "steps": (2.2, 1),
+        "bridleway": (2.4, 1),
+    }
+    def_w, def_lanes = defaults.get(hw, (6.0, 2))
+    lanes = def_lanes
+    if tags.get("lanes") is not None:
+        m_l = re.search(r"([0-9]+)", str(tags.get("lanes")))
+        if m_l:
+            lanes = max(1, min(12, int(m_l.group(1))))
+    explicit_w = _parse_numeric_meters(tags.get("width"))
+    if explicit_w is not None and 0.8 <= explicit_w <= 60.0:
+        width_m = explicit_w
+    elif tags.get("lanes") is not None:
+        width_m = max(3.2, min(40.0, lanes * 3.4))
+    else:
+        width_m = def_w
+    return round(width_m, 2), lanes
+
+
+def _extract_element_coords(el: dict[str, Any]) -> list[tuple[float, float]]:
+    """Extract ordered (lat, lon) points from an Overpass way or relation (outer ring)."""
+    etype = el.get("type")
+    if etype == "way":
+        geom = el.get("geometry") or []
+        return [
+            (float(pt["lat"]), float(pt["lon"]))
+            for pt in geom
+            if pt.get("lat") is not None and pt.get("lon") is not None
+        ]
+    if etype == "relation":
+        best: list[tuple[float, float]] = []
+        for mem in el.get("members") or []:
+            if mem.get("role") not in ("outer", "", None):
+                continue
+            geom = mem.get("geometry") or []
+            pts = [
+                (float(pt["lat"]), float(pt["lon"]))
+                for pt in geom
+                if pt.get("lat") is not None and pt.get("lon") is not None
+            ]
+            if len(pts) > len(best):
+                best = pts
+        return best
+    return []
+
+
+def _hydrate_osm_map_elements(raw_elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OSM API 0.6 map.json flat node/way/relation elements into Overpass out-geom format."""
+    nodes: dict[int, tuple[float, float]] = {}
+    way_geoms: dict[int, list[dict[str, float]]] = {}
+    out: list[dict[str, Any]] = []
+    for el in raw_elements:
+        if el.get("type") == "node" and el.get("id") is not None:
+            lat = el.get("lat")
+            lon = el.get("lon")
+            if lat is not None and lon is not None:
+                nodes[int(el["id"])] = (float(lat), float(lon))
+                if el.get("tags"):
+                    out.append(el)
+    for el in raw_elements:
+        if el.get("type") == "way" and el.get("id") is not None:
+            geom = [
+                {"lat": nodes[nid][0], "lon": nodes[nid][1]}
+                for nid in (el.get("nodes") or [])
+                if nid in nodes
+            ]
+            way_geoms[int(el["id"])] = geom
+            if el.get("tags") and len(geom) >= 2:
+                copy_el = dict(el)
+                copy_el["geometry"] = geom
+                out.append(copy_el)
+    for el in raw_elements:
+        if el.get("type") == "relation" and el.get("tags"):
+            hydrated_members = []
+            for mem in el.get("members") or []:
+                if mem.get("type") == "way" and mem.get("ref") in way_geoms:
+                    m_copy = dict(mem)
+                    m_copy["geometry"] = way_geoms[int(mem["ref"])]
+                    hydrated_members.append(m_copy)
+            if hydrated_members:
+                r_copy = dict(el)
+                r_copy["members"] = hydrated_members
+                out.append(r_copy)
+    return out
+
+
+def _fetch_overpass_chunk(south: float, west: float, north: float, east: float) -> tuple[list[dict[str, Any]], str]:
+    """Query OpenStreetMap Overpass mirrors with retry/fallback + official OSM 0.6 map.json fallback."""
+    bbox = f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}"
+    query = (
+        "[out:json][timeout:10];\n"
+        "(\n"
+        f'  way["building"]({bbox});\n'
+        f'  relation["building"]({bbox});\n'
+        f'  way["highway"]({bbox});\n'
+        f'  way["natural"~"water|wood|grassland|scrub|heath|cliff|bare_rock|sand|beach"]({bbox});\n'
+        f'  relation["natural"="water"]({bbox});\n'
+        f'  way["waterway"~"river|canal|stream|dock|riverbank"]({bbox});\n'
+        f'  way["leisure"~"park|garden|playground|pitch|nature_reserve"]({bbox});\n'
+        f'  way["landuse"~"forest|grass|meadow|recreation_ground|village_green|plaza|cemetery|reservoir|basin"]({bbox});\n'
+        f'  way["place"="square"]({bbox});\n'
+        f'  node["name"]["tourism"]({bbox});\n'
+        f'  node["name"]["historic"]({bbox});\n'
+        f'  node["name"]["man_made"]({bbox});\n'
+        f'  node["name"]["amenity"~"theatre|cinema|museum|arts_centre|place_of_worship|university|townhall|library|fountain|cafe|restaurant"]({bbox});\n'
+        f'  node["name"]["railway"~"station|subway_entrance|halt"]({bbox});\n'
+        f'  node["name"]["natural"~"peak|cliff|waterfall|cave_entrance"]({bbox});\n'
+        ");\n"
+        "out body geom;"
+    )
+    headers = {"User-Agent": "AitherNet-ShadowBroker-WorldChunk/1.0 (https://aithernet.aitherium.com)"}
+    with _OVERPASS_SEM:
+        for mirror in _OVERPASS_MIRRORS:
+            host_label = mirror.split("//", 1)[-1].split("/", 1)[0]
+            try:
+                with httpx.Client(timeout=10.0, headers=headers, follow_redirects=True) as client:
+                    r = client.post(mirror, data={"data": query})
+                    if r.status_code == 200:
+                        payload = r.json()
+                        elems = payload.get("elements")
+                        if isinstance(elems, list):
+                            return elems, host_label
+                    logger.debug("Overpass mirror %s returned HTTP %s", host_label, r.status_code)
+            except Exception as exc:
+                logger.debug("Overpass mirror %s failed: %s", host_label, exc)
+
+        # Final fallback: Official OpenStreetMap API v0.6 map.json (fast & reliable for 240m-600m chunks)
+        try:
+            with httpx.Client(timeout=12.0, headers=headers, follow_redirects=True) as client:
+                r = client.get(
+                    _OSM_MAP_API_URL,
+                    params={"bbox": f"{west:.6f},{south:.6f},{east:.6f},{north:.6f}"},
+                )
+                if r.status_code == 200:
+                    raw_elems = r.json().get("elements")
+                    if isinstance(raw_elems, list):
+                        return _hydrate_osm_map_elements(raw_elems), "api.openstreetmap.org"
+        except Exception as exc:
+            logger.debug("OSM 0.6 map.json fallback failed: %s", exc)
+    return [], "overpass-unavailable"
+
+
+def _fetch_terrain_grid(
+    anchor_lat: float,
+    anchor_lng: float,
+    x_min: float,
+    x_max: float,
+    z_min: float,
+    z_max: float,
+    m_lat: float,
+    m_lng: float,
+    grid_size: int = 9,
+) -> dict[str, Any]:
+    """Fetch a 9x9 Open-Meteo elevation heightfield relative to the shared anchor elevation."""
+    anchor_key = f"{anchor_lat:.4f}_{anchor_lng:.4f}"
+    now = time.time()
+    cached_anchor_elev: float | None = None
+    with _CHUNK_LOCK:
+        entry = _ANCHOR_ELEV_CACHE.get(anchor_key)
+        if entry and (now - entry[0]) < _CHUNK_CACHE_TTL_S:
+            cached_anchor_elev = entry[1]
+
+    lats: list[str] = []
+    lngs: list[str] = []
+    span_x = x_max - x_min
+    span_z = z_max - z_min
+    denom = max(1, grid_size - 1)
+    for iz in range(grid_size):
+        z = z_min + (iz / denom) * span_z
+        lat_pt = max(-85.0, min(85.0, anchor_lat - z / m_lat))
+        for ix in range(grid_size):
+            x = x_min + (ix / denom) * span_x
+            lng_pt = anchor_lng + x / m_lng
+            lats.append(f"{lat_pt:.5f}")
+            lngs.append(f"{lng_pt:.5f}")
+
+    need_anchor = cached_anchor_elev is None
+    if need_anchor:
+        lats.append(f"{anchor_lat:.5f}")
+        lngs.append(f"{anchor_lng:.5f}")
+
+    anchor_elev = float(cached_anchor_elev or 0.0)
+    heights: list[list[float]] = [[0.0 for _ in range(grid_size)] for _ in range(grid_size)]
+    min_rel = 0.0
+    max_rel = 0.0
+    terrain_ok = False
+
+    with _ELEV_SEM:
+        for attempt in range(2):
+            try:
+                with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+                    r = client.get(
+                        "https://api.open-meteo.com/v1/elevation",
+                        params={"latitude": ",".join(lats), "longitude": ",".join(lngs)},
+                    )
+                    if r.status_code == 200:
+                        elevs = r.json().get("elevation") or []
+                        expected = grid_size * grid_size + (1 if need_anchor else 0)
+                        if len(elevs) >= expected:
+                            if need_anchor:
+                                anchor_elev = float(elevs[grid_size * grid_size] or 0.0)
+                                with _CHUNK_LOCK:
+                                    _ANCHOR_ELEV_CACHE[anchor_key] = (now, anchor_elev)
+                            rels: list[float] = []
+                            for iz in range(grid_size):
+                                row: list[float] = []
+                                for ix in range(grid_size):
+                                    v = float(elevs[iz * grid_size + ix] or anchor_elev) - anchor_elev
+                                    vr = round(v, 2)
+                                    row.append(vr)
+                                    rels.append(vr)
+                                heights[iz] = row
+                            if rels:
+                                min_rel = min(rels)
+                                max_rel = max(rels)
+                            terrain_ok = True
+                            break
+            except Exception as exc:
+                logger.debug("Open-Meteo elevation grid attempt %d fallback: %s", attempt + 1, exc)
+            if attempt == 0:
+                time.sleep(0.35)
+
+    return {
+        "available": terrain_ok,
+        "grid_size": grid_size,
+        "anchor_elevation_m": round(anchor_elev, 2),
+        "min_rel_m": round(min_rel, 2),
+        "max_rel_m": round(max_rel, 2),
+        "heights_m": heights,
+    }
+
+
+def _get_cached_chunk_weather(lat: float, lng: float) -> dict[str, Any]:
+    key = f"{round(lat, 2):.2f}_{round(lng, 2):.2f}"
+    now = time.time()
+    with _CHUNK_LOCK:
+        hit = _WEATHER_CACHE.get(key)
+        if hit and (now - hit[0]) < _WEATHER_CACHE_TTL_S:
+            return dict(hit[1])
+        wx_lock = _WEATHER_INFLIGHT.setdefault(key, threading.Lock())
+    with wx_lock:
+        now2 = time.time()
+        with _CHUNK_LOCK:
+            hit2 = _WEATHER_CACHE.get(key)
+            if hit2 and (now2 - hit2[0]) < _WEATHER_CACHE_TTL_S:
+                return dict(hit2[1])
+        full = _collect_live_weather(lat, lng, force_weather_retry=False)
+        snap = {
+            "available": bool(full.get("available")),
+            "temp_c": full.get("temp_c"),
+            "wind_kmh": full.get("wind_kmh"),
+            "cloud_cover_pct": full.get("cloud_cover_pct"),
+            "precipitation_mm": full.get("precipitation_mm"),
+            "weather_code": full.get("weather_code"),
+            "condition": full.get("condition") or "Unknown",
+            "is_day": full.get("is_day"),
+        }
+        if snap["available"]:
+            with _CHUNK_LOCK:
+                _WEATHER_CACHE[key] = (now2, snap)
+        return dict(snap)
+
+
+def _parse_overpass_elements_to_chunk(
+    elements: list[dict[str, Any]],
+    anchor_lat: float,
+    anchor_lng: float,
+    m_lat: float,
+    m_lng: float,
+) -> dict[str, list[dict[str, Any]]]:
+    buildings: list[dict[str, Any]] = []
+    roads: list[dict[str, Any]] = []
+    water: list[dict[str, Any]] = []
+    parks: list[dict[str, Any]] = []
+    pois: list[dict[str, Any]] = []
+
+    seen_ids: set[str] = set()
+    for el in elements:
+        etype = str(el.get("type") or "")
+        eid = el.get("id")
+        if eid is None:
+            continue
+        osm_id = f"{etype}/{eid}"
+        if osm_id in seen_ids:
+            continue
+        seen_ids.add(osm_id)
+        tags = el.get("tags") or {}
+        if not isinstance(tags, dict) or not tags:
+            continue
+
+        name = str(tags.get("name:en") or tags.get("name") or "").strip()[:100]
+
+        if etype == "node":
+            n_lat = el.get("lat")
+            n_lng = el.get("lon")
+            if n_lat is None or n_lng is None or not name:
+                continue
+            pt = _latlng_to_local(float(n_lat), float(n_lng), anchor_lat, anchor_lng, m_lat, m_lng)
+            cat = str(
+                tags.get("tourism")
+                or tags.get("historic")
+                or tags.get("man_made")
+                or tags.get("natural")
+                or tags.get("railway")
+                or tags.get("amenity")
+                or "poi"
+            )
+            pois.append({
+                "osm_id": osm_id,
+                "name": name,
+                "category": cat,
+                "x": pt[0],
+                "z": pt[1],
+                "lat": round(float(n_lat), 6),
+                "lng": round(float(n_lng), 6),
+            })
+            continue
+
+        raw_coords = _extract_element_coords(el)
+        if len(raw_coords) < 2:
+            continue
+        local_pts = [_latlng_to_local(la, lo, anchor_lat, anchor_lng, m_lat, m_lng) for la, lo in raw_coords]
+        is_closed = len(local_pts) >= 4 and local_pts[0] == local_pts[-1]
+
+        # 1) Buildings
+        if tags.get("building") and str(tags.get("building")).lower() != "no":
+            ring = local_pts[:-1] if is_closed else local_pts
+            if len(ring) >= 3:
+                height_m, min_height_m, levels = _estimate_building_height(tags, osm_id)
+                cx_m = round(sum(p[0] for p in ring) / len(ring), 2)
+                cz_m = round(sum(p[1] for p in ring) / len(ring), 2)
+                is_lm = bool(
+                    name
+                    or tags.get("tourism")
+                    or tags.get("historic")
+                    or tags.get("amenity") in ("theatre", "museum", "place_of_worship", "townhall", "university")
+                )
+                buildings.append({
+                    "osm_id": osm_id,
+                    "name": name,
+                    "building_type": str(tags.get("building") or "yes"),
+                    "height_m": height_m,
+                    "min_height_m": min_height_m,
+                    "levels": levels,
+                    "roof_shape": str(tags.get("roof:shape") or "flat"),
+                    "material": str(tags.get("building:material") or tags.get("material") or ""),
+                    "color": str(tags.get("building:colour") or tags.get("colour") or ""),
+                    "is_landmark": is_lm,
+                    "center": [cx_m, cz_m],
+                    "footprint": ring,
+                })
+            continue
+
+        # 2) Water (polygons and rivers/canals)
+        is_water = (
+            tags.get("natural") == "water"
+            or bool(tags.get("waterway"))
+            or tags.get("landuse") in ("reservoir", "basin")
+        )
+        if is_water:
+            wtype = str(tags.get("waterway") or tags.get("natural") or tags.get("landuse") or "water")
+            kind = "polygon" if (is_closed and wtype not in ("river", "canal", "stream")) else "polyline"
+            pts_out = local_pts[:-1] if (kind == "polygon" and is_closed) else local_pts
+            if len(pts_out) >= (3 if kind == "polygon" else 2):
+                def_w = {"river": 18.0, "canal": 10.0, "stream": 3.5, "dock": 24.0}.get(wtype, 12.0)
+                w_m = _parse_numeric_meters(tags.get("width")) or def_w
+                water.append({
+                    "osm_id": osm_id,
+                    "name": name,
+                    "kind": kind,
+                    "water_type": wtype,
+                    "width_m": round(float(w_m), 2),
+                    "points": pts_out,
+                })
+            continue
+
+        # 3) Parks / Landuse / Natural terrain overlays (including pedestrian plazas)
+        is_park_or_land = (
+            bool(tags.get("leisure"))
+            or tags.get("landuse") in ("forest", "grass", "meadow", "recreation_ground", "village_green", "plaza", "cemetery")
+            or tags.get("natural") in ("wood", "grassland", "scrub", "heath", "cliff", "bare_rock", "sand", "beach")
+            or tags.get("place") == "square"
+            or (tags.get("highway") == "pedestrian" and tags.get("area") == "yes")
+        )
+        if is_park_or_land:
+            cat = str(
+                tags.get("leisure")
+                or tags.get("natural")
+                or tags.get("landuse")
+                or ("plaza" if tags.get("place") == "square" or tags.get("highway") == "pedestrian" else "park")
+            )
+            kind = "polygon" if is_closed else "polyline"
+            pts_out = local_pts[:-1] if (kind == "polygon" and is_closed) else local_pts
+            if len(pts_out) >= (3 if kind == "polygon" else 2):
+                parks.append({
+                    "osm_id": osm_id,
+                    "name": name,
+                    "kind": kind,
+                    "category": cat,
+                    "points": pts_out,
+                })
+            continue
+
+        # 4) Roads / Streets
+        hw = str(tags.get("highway") or "").strip()
+        if hw:
+            width_m, lanes = _estimate_road_dims(tags, hw)
+            bridge = str(tags.get("bridge") or "").lower() not in ("", "no", "false")
+            tunnel = str(tags.get("tunnel") or "").lower() not in ("", "no", "false")
+            try:
+                layer = int(tags.get("layer") or 0)
+            except (TypeError, ValueError):
+                layer = 1 if bridge else (-1 if tunnel else 0)
+            roads.append({
+                "osm_id": osm_id,
+                "name": name,
+                "highway": hw,
+                "width_m": width_m,
+                "lanes": lanes,
+                "bridge": bridge,
+                "tunnel": tunnel,
+                "layer": layer,
+                "surface": str(tags.get("surface") or ""),
+                "points": local_pts,
+            })
+
+    return {
+        "buildings": buildings[:450],
+        "roads": roads[:350],
+        "water": water[:80],
+        "parks": parks[:120],
+        "pois": pois[:50],
+    }
+
+
+def get_world_chunk(
+    *,
+    lat: float,
+    lng: float,
+    cx: int = 0,
+    cz: int = 0,
+    chunk_m: int = 240,
+) -> dict[str, Any]:
+    """Build or serve a cached real-world 3D procedural chunk (OSM geometry + 9x9 elevation + live weather)."""
+    anchor_lat = max(-85.0, min(85.0, float(lat)))
+    anchor_lng = max(-180.0, min(180.0, float(lng)))
+    cx_i = int(cx)
+    cz_i = int(cz)
+    size_m = max(80, min(600, int(chunk_m)))
+
+    m_lat, m_lng = _local_meters_factors(anchor_lat)
+    x_min = round((cx_i - 0.5) * size_m, 2)
+    x_max = round((cx_i + 0.5) * size_m, 2)
+    z_min = round((cz_i - 0.5) * size_m, 2)
+    z_max = round((cz_i + 0.5) * size_m, 2)
+
+    south = max(-85.0, min(85.0, anchor_lat - z_max / m_lat))
+    north = max(-85.0, min(85.0, anchor_lat - z_min / m_lat))
+    west = anchor_lng + x_min / m_lng
+    east = anchor_lng + x_max / m_lng
+
+    chunk_key = _SAFE_SLUG_RE.sub("_", f"{anchor_lat:.4f}_{anchor_lng:.4f}_{cx_i}_{cz_i}_{size_m}")
+    cache_path = _chunks_dir() / f"{chunk_key}.json"
+
+    with _CHUNK_LOCK:
+        key_lock = _CHUNK_INFLIGHT.setdefault(chunk_key, threading.Lock())
+
+    with key_lock:
+        if cache_path.is_file():
+            try:
+                age_s = time.time() - cache_path.stat().st_mtime
+                if age_s < _CHUNK_CACHE_TTL_S:
+                    cached_doc = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if isinstance(cached_doc, dict) and cached_doc.get("ok"):
+                        cached_doc["cached"] = True
+                        cached_doc["weather"] = _get_cached_chunk_weather(
+                            (south + north) / 2.0, (west + east) / 2.0
+                        )
+                        return cached_doc
+            except Exception as exc:
+                logger.debug("Chunk cache read miss for %s: %s", chunk_key, exc)
+
+        # Pad Overpass query slightly (+12m) so boundary buildings aren't lost
+        pad_lat = 12.0 / m_lat
+        pad_lng = 12.0 / m_lng
+        q_south = max(-85.0, south - pad_lat)
+        q_north = min(85.0, north + pad_lat)
+        q_west = west - pad_lng
+        q_east = east + pad_lng
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_osm = pool.submit(_fetch_overpass_chunk, q_south, q_west, q_north, q_east)
+            f_terr = pool.submit(
+                _fetch_terrain_grid,
+                anchor_lat,
+                anchor_lng,
+                x_min,
+                x_max,
+                z_min,
+                z_max,
+                m_lat,
+                m_lng,
+                9,
+            )
+            f_wx = pool.submit(_get_cached_chunk_weather, (south + north) / 2.0, (west + east) / 2.0)
+
+            elements, overpass_source = f_osm.result()
+            terrain = f_terr.result()
+            weather = f_wx.result()
+
+        parsed = _parse_overpass_elements_to_chunk(elements, anchor_lat, anchor_lng, m_lat, m_lng)
+
+        # Mitigate Copernicus DSM skyscraper-roof artifacts in dense high-rise cores
+        # (e.g. Midtown Manhattan where 90m DSM reflects 120m rooftops rather than street level),
+        # while preserving 100% raw terrain relief on cliffs, valleys, canyons, and rural terrain.
+        bldgs = parsed["buildings"]
+        max_bldg_h = max((float(b.get("height_m") or 0.0) for b in bldgs), default=0.0)
+        raw_relief = float(terrain.get("max_rel_m") or 0.0) - float(terrain.get("min_rel_m") or 0.0)
+        if len(bldgs) >= 15 and max_bldg_h >= 45.0 and raw_relief > 35.0:
+            scale = 0.12
+            damped_rows = [
+                [round(float(v) * scale, 2) for v in row]
+                for row in (terrain.get("heights_m") or [])
+            ]
+            flat_vals = [v for row in damped_rows for v in row]
+            terrain["heights_m"] = damped_rows
+            terrain["min_rel_m"] = min(flat_vals) if flat_vals else 0.0
+            terrain["max_rel_m"] = max(flat_vals) if flat_vals else 0.0
+            terrain["dsm_urban_damped"] = True
+
+        chunk_doc: dict[str, Any] = {
+            "ok": True,
+            "chunk_key": chunk_key,
+            "cached": False,
+            "source": overpass_source,
+            "anchor": {
+                "lat": round(anchor_lat, 6),
+                "lng": round(anchor_lng, 6),
+                "elevation_m": terrain.get("anchor_elevation_m", 0.0),
+            },
+            "chunk": {
+                "cx": cx_i,
+                "cz": cz_i,
+                "chunk_m": size_m,
+                "x_min": x_min,
+                "x_max": x_max,
+                "z_min": z_min,
+                "z_max": z_max,
+            },
+            "coordinate_frame": {
+                "x": "east_m",
+                "y": "up_m",
+                "z": "south_m",
+                "meters_per_deg_lat": round(m_lat, 3),
+                "meters_per_deg_lng": round(m_lng, 3),
+            },
+            "bbox": {
+                "south": round(south, 6),
+                "west": round(west, 6),
+                "north": round(north, 6),
+                "east": round(east, 6),
+            },
+            "terrain": terrain,
+            "weather": weather,
+            "buildings": parsed["buildings"],
+            "roads": parsed["roads"],
+            "water": parsed["water"],
+            "parks": parsed["parks"],
+            "pois": parsed["pois"],
+            "counts": {
+                "buildings": len(parsed["buildings"]),
+                "roads": len(parsed["roads"]),
+                "water": len(parsed["water"]),
+                "parks": len(parsed["parks"]),
+                "pois": len(parsed["pois"]),
+            },
+        }
+        # Only persist to disk cache when Overpass succeeded AND terrain resolved (or fallback cleanly)
+        if overpass_source != "overpass-unavailable" and terrain.get("available", True):
+            try:
+                _atomic_write_json(cache_path, chunk_doc)
+            except Exception as exc:
+                logger.debug("Chunk cache write skipped: %s", exc)
+        return chunk_doc
+
+
+def get_expedition_world_chunk(
+    expedition_id: str,
+    *,
+    cx: int = 0,
+    cz: int = 0,
+    chunk_m: int = 240,
+    stop_index: int = 0,
+) -> dict[str, Any] | None:
+    """Resolve an expedition's stop anchor coordinates and return its real-world 3D chunk."""
+    doc = get_expedition(expedition_id)
+    if not doc:
+        return None
+    stops = doc.get("stops") or []
+    lat: float | None = None
+    lng: float | None = None
+    label = str(doc.get("destination_label") or doc.get("title") or expedition_id)
+    if stops:
+        idx = max(0, min(len(stops) - 1, int(stop_index)))
+        st = stops[idx]
+        if st.get("lat") is not None and st.get("lng") is not None:
+            lat = float(st["lat"])
+            lng = float(st["lng"])
+            label = str(st.get("display_name") or st.get("query") or label)
+    if lat is None or lng is None:
+        pos = doc.get("current_position") or doc.get("origin") or _ORIGIN_HQ
+        lat = float(pos.get("lat", _ORIGIN_HQ["lat"]))
+        lng = float(pos.get("lng", _ORIGIN_HQ["lng"]))
+
+    chunk = get_world_chunk(lat=lat, lng=lng, cx=cx, cz=cz, chunk_m=chunk_m)
+    chunk["expedition_id"] = expedition_id
+    chunk["stop_index"] = int(stop_index)
+    chunk["label"] = label
+    chunk["agent_persona"] = doc.get("agent_persona") or "aither"
+    return chunk
 
 
 # ---------------------------------------------------------------------------
@@ -1334,8 +2351,24 @@ def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
                 {"title": w.get("title"), "snippet": (w.get("snippet") or "")[:220], "url": w.get("url")}
                 for w in (s.get("web_intel") or [])[:4]
             ],
+            "vision_notes": [
+                {"source_type": vn.get("source_type"), "title": vn.get("title"), "observation": (vn.get("observation") or "")[:240]}
+                for vn in (s.get("vision_notes") or [])[:3]
+                if vn.get("verified")
+            ],
             "photo_count": len(s.get("photos") or []),
         })
+
+    steering_list = [
+        {"ts": sd.get("ts"), "instruction": sd.get("instruction")}
+        for sd in (doc.get("steering_directives") or [])[-5:]
+    ]
+    steering_block = (
+        f"OPERATOR STEERING DIRECTIVES (address these explicitly in the report):\n"
+        f"{json.dumps(steering_list, ensure_ascii=False)}\n\n"
+        if steering_list
+        else ""
+    )
 
     prompt = (
         "You are an elite field correspondent and geospatial engineer writing an AitherNet / ShadowBroker "
@@ -1344,7 +2377,7 @@ def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
         "STRICT RULES:\n"
         "1. Use ONLY the verified live evidence provided below — NEVER invent measurements, names, or weather.\n"
         "2. Write with crisp, vivid, documentary storytelling — zero corporate fluff.\n"
-        "3. Explicitly highlight Human Engineering vs. Nature AND weave any real weather hold / return pass into the story.\n"
+        "3. Explicitly highlight Human Engineering vs. Nature, incorporate any verified aither-vision satellite/camera observations, AND weave any real weather hold / return pass into the story.\n"
         "4. Return ONLY valid JSON matching this exact schema:\n"
         "{\n"
         '  "headline": "punchy documentary title",\n'
@@ -1355,7 +2388,7 @@ def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
         '  "weather_story": "1 paragraph on real conditions and any Pass 2 weather adaptation",\n'
         '  "scores": {"overall_wonder": 0-100, "engineering_audacity": 0-100, "natural_drama": 0-100, "remoteness": 0-100, "live_activity": 0-100},\n'
         '  "chapters": [{"title": "01 · ...", "body": "..."}, {"title": "02 · ...", "body": "..."}, {"title": "03 · ...", "body": "..."}, {"title": "04 · ...", "body": "..."}],\n'
-        '  "field_highlights": [{"category": "ENGINEERING|NATURE|SENSOR|WEATHER|EYEWITNESS", "title": "...", "detail": "...", "evidence_source": "..."}],\n'
+        '  "field_highlights": [{"category": "ENGINEERING|NATURE|SENSOR|WEATHER|VISION|EYEWITNESS", "title": "...", "detail": "...", "evidence_source": "..."}],\n'
         '  "voice_script": "2-3 punchy spoken sentences for the audio field dispatch (plain English, no markdown)"\n'
         "}\n\n"
         f"EXPEDITION CONTEXT:\n"
@@ -1363,7 +2396,8 @@ def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
         f"Agent: {doc.get('agent_name')} ({doc.get('agent_persona')})\n"
         f"Focus: {doc.get('focus')}\n"
         f"Mission Brief: {doc.get('mission_brief')}\n\n"
-        f"VERIFIED LIVE EVIDENCE:\n{json.dumps(compact_stops, ensure_ascii=False)[:4200]}"
+        f"{steering_block}"
+        f"VERIFIED LIVE EVIDENCE:\n{json.dumps(compact_stops, ensure_ascii=False)[:4800]}"
     )
 
     try:
@@ -1744,7 +2778,32 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
         # Allocate 5% -> 82% across all stops
         span_per_stop = 77.0 / n_stops
 
+        def _emit_sub_agents(stop_idx: int, states: dict[str, dict[str, str]], pct: int, msg: str) -> None:
+            doc["sub_agents"] = dict(states)
+            _emit_step(
+                doc,
+                event_type="sub_agent_status",
+                phase="sub_agents",
+                progress_pct=pct,
+                stop_index=stop_idx,
+                message=msg,
+                detail={"stop_index": stop_idx, "sub_agents": dict(states)},
+                persist=False,
+            )
+
         for idx, st in enumerate(stops):
+            if _is_cancelled(expedition_id):
+                doc["status"] = "cancelled"
+                _emit_step(
+                    doc,
+                    event_type="cancelled",
+                    phase="cancelled",
+                    progress_pct=int(doc.get("progress_pct") or 0),
+                    status="cancelled",
+                    message="Expedition cancelled by operator directive.",
+                )
+                return
+
             base_pct = 5.0 + idx * span_per_stop
             st["index"] = idx
             st["status"] = "geocoding"
@@ -1758,7 +2817,7 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                 doc,
                 event_type="phase_started",
                 phase="geocode",
-                progress_pct=int(base_pct + span_per_stop * 0.06),
+                progress_pct=int(base_pct + span_per_stop * 0.05),
                 stop_index=idx,
                 message=f"Stop {idx + 1}/{n_stops}: Locking exact coordinates for {st.get('query') or 'selected point'}…",
             )
@@ -1782,32 +2841,55 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                 if not doc.get("title") or doc["title"].startswith("Expedition to Coord"):
                     doc["title"] = f"Expedition: {geo['display_name'].split(',')[0]}"
 
-            # 2) Stream smooth great-circle agent transit waypoints so the user watches the agent travel!
+            # 2) Stream smooth 12-step great-circle agent transit waypoints
+            short_dest = geo["display_name"].split(",")[0]
             arc = _great_circle_points(prev_lat, prev_lng, geo["lat"], geo["lng"], steps=12)
-            for step_i, frac in ((3, 0.25), (6, 0.50), (9, 0.75), (12, 1.0)):
-                pt = arc[step_i]
+            for step_i in range(1, 13):
+                if _is_cancelled(expedition_id):
+                    doc["status"] = "cancelled"
+                    _emit_step(
+                        doc,
+                        event_type="cancelled",
+                        phase="cancelled",
+                        progress_pct=int(doc.get("progress_pct") or 0),
+                        status="cancelled",
+                        message="Expedition cancelled in transit by operator directive.",
+                    )
+                    return
+                frac = step_i / 12.0
+                pt = arc[min(step_i, len(arc) - 1)]
                 _emit_step(
                     doc,
                     event_type="agent_position",
                     phase="transit",
-                    progress_pct=int(base_pct + span_per_stop * (0.08 + 0.14 * frac)),
+                    progress_pct=int(base_pct + span_per_stop * (0.06 + 0.14 * frac)),
                     stop_index=idx,
                     message=(
-                        f"In transit to {geo['display_name'].split(',')[0]} "
-                        f"({int(transit_km * frac):,} / {int(transit_km):,} km · HDG {int(bearing)}°)"
-                        if frac < 1.0
-                        else f"Arrived on station over {geo['display_name'].split(',')[0]} ({geo['lat']:.4f}, {geo['lng']:.4f})"
+                        f"In transit to {short_dest} "
+                        f"({int(transit_km * frac):,} / {int(transit_km):,} km · HDG {int(bearing)}° · leg {step_i}/12)"
+                        if step_i < 12
+                        else f"Arrived on station over {short_dest} ({geo['lat']:.4f}, {geo['lng']:.4f})"
                     ),
+                    detail={"transit_step": step_i, "transit_total": 12, "transit_frac": round(frac, 3)},
                     position={
                         "lat": pt[1],
                         "lng": pt[0],
                         "bearing_deg": bearing,
-                        "mode": "transit" if frac < 1.0 else "on_station",
-                        "status_label": f"En route to {geo['display_name'].split(',')[0]}" if frac < 1.0 else f"On station · {geo['display_name'].split(',')[0]}",
+                        "mode": "transit" if step_i < 12 else "on_station",
+                        "status_label": f"En route to {short_dest}" if step_i < 12 else f"On station · {short_dest}",
                     },
-                    persist=(frac == 1.0),
+                    persist=(step_i == 12),
                 )
-                time.sleep(0.28)
+                time.sleep(0.08)
+
+            sub_states: dict[str, dict[str, str]] = {
+                "weather": {"status": "active", "summary": "Querying Open-Meteo"},
+                "sensors": {"status": "queued", "summary": "Standing by"},
+                "landmarks": {"status": "queued", "summary": "Standing by"},
+                "vision": {"status": "queued", "summary": "Standing by"},
+                "microsec": {"status": "queued", "summary": "Standing by"},
+            }
+            _emit_sub_agents(idx, sub_states, int(base_pct + span_per_stop * 0.22), f"Sub-agent fan-out initialized at {short_dest}")
 
             # 3) Live Weather Check + Authentic Weather Hold / Return Pass
             st["status"] = "weather_check"
@@ -1815,9 +2897,9 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                 doc,
                 event_type="phase_started",
                 phase="weather_recon",
-                progress_pct=int(base_pct + span_per_stop * 0.26),
+                progress_pct=int(base_pct + span_per_stop * 0.24),
                 stop_index=idx,
-                message=f"Checking live local meteorology & optical visibility at {geo['display_name'].split(',')[0]}…",
+                message=f"Checking live local meteorology & optical visibility at {short_dest}…",
                 position={
                     "lat": geo["lat"],
                     "lng": geo["lng"],
@@ -1829,6 +2911,10 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
             weather = _collect_live_weather(geo["lat"], geo["lng"], force_weather_retry=force_weather_retry)
             st["weather"] = weather
             st["elevation_m"] = weather.get("elevation_m")
+            sub_states["weather"] = {
+                "status": "done",
+                "summary": f"{weather.get('condition', 'Checked')} · {weather.get('temp_c', '—')}°C",
+            }
 
             if weather.get("weather_hold_triggered"):
                 st["pass_count"] = max(2, int(st.get("pass_count") or 1) + 1)
@@ -1836,7 +2922,7 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                     doc,
                     event_type="weather_hold",
                     phase="weather_hold",
-                    progress_pct=int(base_pct + span_per_stop * 0.32),
+                    progress_pct=int(base_pct + span_per_stop * 0.30),
                     stop_index=idx,
                     message=(
                         f"WEATHER HOLD (Pass 1): {weather.get('weather_hold_reason')} — "
@@ -1852,12 +2938,12 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                         "status_label": f"Weather Hold -> Executing Pass {st['pass_count']}",
                     },
                 )
-                time.sleep(0.35)
+                time.sleep(0.25)
                 _emit_step(
                     doc,
                     event_type="return_pass",
                     phase="return_pass",
-                    progress_pct=int(base_pct + span_per_stop * 0.38),
+                    progress_pct=int(base_pct + span_per_stop * 0.35),
                     stop_index=idx,
                     message=f"PASS {st['pass_count']} ACTIVE: Switching to live ground CCTV + orbital sensors + clear-sky visual archives.",
                     position={
@@ -1873,7 +2959,7 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                     doc,
                     event_type="discovery",
                     phase="weather_recon",
-                    progress_pct=int(base_pct + span_per_stop * 0.36),
+                    progress_pct=int(base_pct + span_per_stop * 0.34),
                     stop_index=idx,
                     message=(
                         f"Weather clear for recon: {weather.get('condition')} · {weather.get('temp_c')}°C · "
@@ -1884,11 +2970,13 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
 
             # 4) ShadowBroker Live Geospatial Sensor Sweep
             st["status"] = "sensor_sweep"
+            sub_states["sensors"] = {"status": "active", "summary": f"Scanning {int(radius_km)} km radius"}
+            _emit_sub_agents(idx, sub_states, int(base_pct + span_per_stop * 0.38), "Sensor scout sweeping airspace, CCTV & satellites")
             _emit_step(
                 doc,
                 event_type="phase_started",
                 phase="shadowbroker_sensors",
-                progress_pct=int(base_pct + span_per_stop * 0.44),
+                progress_pct=int(base_pct + span_per_stop * 0.40),
                 stop_index=idx,
                 message=f"Sweeping ShadowBroker live sensors within {int(radius_km)} km (CCTV, flights, satellites, power, events)…",
                 position={
@@ -1902,11 +2990,15 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
             sensors = _collect_shadowbroker_sensors(geo["lat"], geo["lng"], radius_km=radius_km)
             st["sensors"] = sensors
             c = sensors.get("counts") or {}
+            sub_states["sensors"] = {
+                "status": "done",
+                "summary": f"{c.get('commercial_flights', 0)} flights · {c.get('cctv', 0)} CCTV · {c.get('satellites', 0)} sats",
+            }
             _emit_step(
                 doc,
                 event_type="discovery",
                 phase="shadowbroker_sensors",
-                progress_pct=int(base_pct + span_per_stop * 0.56),
+                progress_pct=int(base_pct + span_per_stop * 0.50),
                 stop_index=idx,
                 message=(
                     f"Sensors locked: {c.get('commercial_flights', 0)} flights ({c.get('military_flights', 0)} mil), "
@@ -1918,13 +3010,15 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
 
             # 5) Ground Recon: Wikipedia + Wikimedia Commons + OSM Overpass + AitherSearch (Parallel!)
             st["status"] = "ground_recon"
+            sub_states["landmarks"] = {"status": "active", "summary": "Overpass + Wikipedia + AitherSearch"}
+            _emit_sub_agents(idx, sub_states, int(base_pct + span_per_stop * 0.54), "Ground scouts deployed in parallel")
             _emit_step(
                 doc,
                 event_type="phase_started",
                 phase="ground_recon",
-                progress_pct=int(base_pct + span_per_stop * 0.62),
+                progress_pct=int(base_pct + span_per_stop * 0.56),
                 stop_index=idx,
-                message=f"Deploying ground scouts: OSM Overpass structures, Wikipedia/Commons imagery & sovereign AitherSearch…",
+                message="Deploying ground scouts: OSM Overpass structures, Wikipedia/Commons imagery & sovereign AitherSearch…",
                 position={
                     "lat": geo["lat"],
                     "lng": geo["lng"],
@@ -1933,7 +3027,7 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                     "status_label": "Mapping ground landmarks & capturing photos",
                 },
             )
-            place_search_term = str(st.get("query") or geo["display_name"].split(",")[0])
+            place_search_term = str(st.get("query") or short_dest)
             with ThreadPoolExecutor(max_workers=3) as sub_pool:
                 f_wiki = sub_pool.submit(_collect_wikipedia_and_photos, place_search_term, geo["lat"], geo["lng"])
                 f_osm = sub_pool.submit(_collect_osm_landmarks, geo["lat"], geo["lng"], 8000)
@@ -1966,12 +3060,16 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
             st["landmarks"] = landmarks
             st["web_intel"] = web_intel
             st["photos"] = merged_photos
+            sub_states["landmarks"] = {
+                "status": "done",
+                "summary": f"{len(landmarks)} landmarks · {len(merged_photos)} photos",
+            }
 
             _emit_step(
                 doc,
                 event_type="discovery",
                 phase="ground_recon",
-                progress_pct=int(base_pct + span_per_stop * 0.84),
+                progress_pct=int(base_pct + span_per_stop * 0.72),
                 stop_index=idx,
                 message=(
                     f"Ground intel gathered: {len(landmarks)} OSM landmarks, {len(wiki_articles)} encyclopedic records, "
@@ -1985,10 +3083,60 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                 },
             )
 
+            # 5b) Visual Eyes + Sovereign aither-vision AI Analysis
+            st["status"] = "vision_recon"
+            sub_states["vision"] = {"status": "active", "summary": "ESRI satellite + aither-vision"}
+            _emit_sub_agents(idx, sub_states, int(base_pct + span_per_stop * 0.76), "Visual scout inspecting ESRI satellite & camera imagery")
+            _emit_step(
+                doc,
+                event_type="phase_started",
+                phase="visual_eyes",
+                progress_pct=int(base_pct + span_per_stop * 0.78),
+                stop_index=idx,
+                message=f"Activating Visual Eyes: ESRI World Imagery tile + CCTV/photos -> local aither-vision AI…",
+                position={
+                    "lat": geo["lat"],
+                    "lng": geo["lng"],
+                    "bearing_deg": bearing,
+                    "mode": "vision_recon",
+                    "status_label": "Analyzing satellite & camera visuals (aither-vision)",
+                },
+            )
+            satellite_info, vision_notes = _collect_visual_eyes(st)
+            st["satellite"] = satellite_info
+            st["vision_notes"] = vision_notes
+            verified_v = sum(1 for vn in vision_notes if vn.get("verified"))
+            sub_states["vision"] = {
+                "status": "done",
+                "summary": f"{verified_v}/{len(vision_notes)} vision notes verified",
+            }
+            _emit_step(
+                doc,
+                event_type="discovery",
+                phase="visual_eyes",
+                progress_pct=int(base_pct + span_per_stop * 0.88),
+                stop_index=idx,
+                message=(
+                    f"Visual Eyes logged {len(vision_notes)} observation(s) ({verified_v} aither-vision verified) "
+                    f"from ESRI z16 satellite tile & field frames."
+                ),
+                detail={
+                    "satellite_tile_url": satellite_info.get("tile_url"),
+                    "vision_notes_count": len(vision_notes),
+                    "verified_count": verified_v,
+                },
+            )
+
             # 6) Zero-Libc Tactical Verification
+            sub_states["microsec"] = {"status": "active", "summary": "awzeal_microsec verify"}
             microsec_res = _run_microsec_field_check(st, expedition_id)
             st["microsec"] = microsec_res
             st["status"] = "completed"
+            sub_states["microsec"] = {
+                "status": "done",
+                "summary": f"risk={microsec_res.get('risk_score', 'n/a')} ({microsec_res.get('exec_us', 0)} µs)",
+            }
+            _emit_sub_agents(idx, sub_states, int(base_pct + span_per_stop * 0.94), f"All sub-agents complete for {short_dest}")
             _emit_step(
                 doc,
                 event_type="phase_completed",
@@ -2001,6 +3149,21 @@ def _execute_expedition_worker(expedition_id: str, *, public_base_url: str, is_r
                 ),
             )
             prev_lat, prev_lng = geo["lat"], geo["lng"]
+
+        if _is_cancelled(expedition_id):
+            doc["status"] = "cancelled"
+            _emit_step(
+                doc,
+                event_type="cancelled",
+                phase="cancelled",
+                progress_pct=int(doc.get("progress_pct") or 0),
+                status="cancelled",
+                message="Expedition cancelled prior to report synthesis.",
+            )
+            return
+
+        # Merge any mid-mission steering directives added while stops ran
+        _merge_external_doc_updates(doc)
 
         # 7) Sovereign Local LLM Field Report Synthesis ($0 local aitherzeal-35b)
         _emit_step(
@@ -2225,6 +3388,10 @@ def dispatch_expedition(
         ],
         "report": {},
         "awseal": {},
+        "steering_directives": [],
+        "qa_history": [],
+        "sub_agents": {},
+        "cancel_requested": False,
         "has_audio": False,
         "package_zip_bytes": 0,
         "error": "",
@@ -2254,13 +3421,379 @@ def trigger_return_pass(expedition_id: str, *, public_base_url: str = "") -> dic
         return {"ok": False, "error": "not_found"}
     if doc.get("status") == "running":
         return {"ok": False, "error": "already_running"}
+    with _CANCEL_LOCK:
+        _CANCEL_FLAGS.discard(expedition_id)
     doc["status"] = "queued"
     doc["phase"] = "return_pass_queued"
     doc["progress_pct"] = 2
+    doc["cancel_requested"] = False
     doc["error"] = ""
     _save_expedition_doc(doc)
     _EXECUTOR.submit(_execute_expedition_worker, expedition_id, public_base_url=public_base_url, is_retry_pass=True)
     return {"ok": True, "expedition_id": expedition_id, "status": "queued", "mode": "return_pass"}
+
+
+def steer_expedition(
+    expedition_id: str,
+    instruction: str,
+    *,
+    priority: str = "high",
+) -> dict[str, Any]:
+    """Inject a live steering directive into an expedition, broadcast SSE, and run a targeted AitherSearch probe."""
+    clean_instr = str(instruction or "").strip()
+    if not clean_instr:
+        raise ValueError("Steering instruction must not be empty.")
+    doc = get_expedition(expedition_id)
+    if not doc:
+        return {"ok": False, "error": "not_found"}
+
+    dest_label = str(doc.get("destination_label") or doc.get("title") or "")
+    focus = str(doc.get("focus") or "human_vs_nature")
+    probe_results, probe_photos = _collect_aither_search(f"{dest_label} {clean_instr[:140]}", focus)
+
+    now = _utc_iso()
+    directive = {
+        "id": f"steer-{secrets.token_hex(4)}",
+        "ts": now,
+        "instruction": clean_instr[:600],
+        "priority": str(priority or "high").lower(),
+        "probe_results": probe_results[:5],
+        "status": "applied",
+    }
+
+    with _LOCK:
+        latest = get_expedition(expedition_id) or doc
+        latest.setdefault("steering_directives", []).append(directive)
+        # Attach unique probe intel to the active (or first) stop so synthesis & Q&A see it immediately
+        stops = latest.get("stops") or []
+        if stops and probe_results:
+            target_stop = next(
+                (s for s in stops if s.get("status") not in ("completed",)),
+                stops[0],
+            )
+            existing_urls = {w.get("url") for w in (target_stop.get("web_intel") or []) if w.get("url")}
+            w_list = target_stop.setdefault("web_intel", [])
+            for pr in probe_results[:4]:
+                if pr.get("url") and pr["url"] not in existing_urls:
+                    w_list.append(pr)
+                    existing_urls.add(pr["url"])
+            if probe_photos:
+                p_list = target_stop.setdefault("photos", [])
+                seen_p = {p.get("url") for p in p_list if p.get("url")}
+                for pp in probe_photos[:2]:
+                    if pp.get("url") and pp["url"] not in seen_p and len(p_list) < 12:
+                        p_list.append(pp)
+                        seen_p.add(pp["url"])
+
+        _emit_step(
+            latest,
+            event_type="steered",
+            phase=str(latest.get("phase") or "steered"),
+            progress_pct=int(latest.get("progress_pct") or 0),
+            message=(
+                f"OPERATOR STEERING APPLIED: {clean_instr[:140]} "
+                f"(+{len(probe_results)} targeted AitherSearch intel hits)"
+            ),
+            detail={
+                "directive": directive,
+                "probe_count": len(probe_results),
+            },
+            persist=True,
+        )
+
+    _emit_flux_sync(
+        "expedition.steered",
+        {
+            "expedition_id": expedition_id,
+            "directive_id": directive["id"],
+            "instruction": clean_instr[:180],
+            "probe_count": len(probe_results),
+        },
+    )
+    return {
+        "ok": True,
+        "expedition_id": expedition_id,
+        "status": latest.get("status"),
+        "directive": directive,
+    }
+
+
+def cancel_expedition(expedition_id: str) -> dict[str, Any]:
+    """Request clean cancellation of a queued or running expedition."""
+    doc = get_expedition(expedition_id)
+    if not doc:
+        return {"ok": False, "error": "not_found"}
+    if doc.get("status") in ("completed", "failed", "cancelled", "interrupted"):
+        return {"ok": True, "expedition_id": expedition_id, "status": doc.get("status"), "already_terminal": True}
+    with _CANCEL_LOCK:
+        _CANCEL_FLAGS.add(expedition_id)
+    with _LOCK:
+        latest = get_expedition(expedition_id) or doc
+        latest["cancel_requested"] = True
+        _emit_step(
+            latest,
+            event_type="cancelled",
+            phase="cancelled",
+            progress_pct=int(latest.get("progress_pct") or 0),
+            status="cancelled",
+            message="Expedition cancelled by operator.",
+            persist=True,
+        )
+    return {"ok": True, "expedition_id": expedition_id, "status": "cancelled"}
+
+
+def _build_grounded_qa_context(doc: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Build compact strictly-grounded evidence bundle and available citation labels for Q&A."""
+    citations: list[str] = []
+    stops_ctx: list[dict[str, Any]] = []
+    for st in doc.get("stops") or []:
+        w = st.get("weather") or {}
+        if w.get("available"):
+            citations.append("Open-Meteo Live Weather")
+        sensors = st.get("sensors") or {}
+        if sensors.get("counts"):
+            citations.append("ShadowBroker Live Sensors")
+        if st.get("landmarks"):
+            citations.append("OpenStreetMap Overpass")
+        if st.get("wikipedia"):
+            citations.append("Wikipedia / Wikimedia Commons")
+        if st.get("web_intel"):
+            citations.append("AitherSearch Web Intel")
+        if any(vn.get("verified") for vn in (st.get("vision_notes") or [])):
+            citations.append("Aither-Vision AI (ESRI / Camera)")
+        stops_ctx.append({
+            "place": st.get("display_name") or st.get("query"),
+            "lat": st.get("lat"),
+            "lng": st.get("lng"),
+            "country": st.get("country"),
+            "elevation_m": st.get("elevation_m"),
+            "transit_km": st.get("transit_km"),
+            "pass_count": st.get("pass_count", 1),
+            "weather": {
+                "condition": w.get("condition"),
+                "temp_c": w.get("temp_c"),
+                "wind_kmh": w.get("wind_kmh"),
+                "cloud_cover_pct": w.get("cloud_cover_pct"),
+                "visibility_km": w.get("visibility_km"),
+                "weather_hold_triggered": w.get("weather_hold_triggered"),
+                "weather_hold_reason": w.get("weather_hold_reason"),
+            },
+            "sensor_counts": sensors.get("counts"),
+            "total_capacity_mw": sensors.get("total_capacity_mw"),
+            "nearest_cctv": (sensors.get("nearest_cctv") or [])[:4],
+            "nearest_flights": (sensors.get("nearest_flights") or [])[:4],
+            "landmarks": (st.get("landmarks") or [])[:10],
+            "wikipedia": [
+                {"title": a.get("title"), "extract": (a.get("extract") or "")[:360]}
+                for a in (st.get("wikipedia") or [])[:3]
+            ],
+            "web_intel": [
+                {"title": wi.get("title"), "snippet": (wi.get("snippet") or "")[:240], "url": wi.get("url")}
+                for wi in (st.get("web_intel") or [])[:6]
+            ],
+            "vision_notes": [
+                {"source_type": vn.get("source_type"), "title": vn.get("title"), "observation": vn.get("observation")}
+                for vn in (st.get("vision_notes") or [])[:4]
+            ],
+            "satellite_tile_url": (st.get("satellite") or {}).get("tile_url"),
+        })
+
+    rep = doc.get("report") or {}
+    bundle = {
+        "expedition_id": doc.get("expedition_id"),
+        "title": doc.get("title"),
+        "status": doc.get("status"),
+        "agent_name": doc.get("agent_name"),
+        "mission_brief": doc.get("mission_brief"),
+        "report_summary": {
+            "headline": rep.get("headline"),
+            "field_verdict": rep.get("field_verdict"),
+            "scores": rep.get("scores"),
+            "executive_dispatch": (rep.get("executive_dispatch") or "")[:900],
+            "human_vs_nature": (rep.get("human_vs_nature") or "")[:600],
+            "weather_story": (rep.get("weather_story") or "")[:500],
+        },
+        "steering_directives": [
+            {"ts": sd.get("ts"), "instruction": sd.get("instruction")}
+            for sd in (doc.get("steering_directives") or [])[-5:]
+        ],
+        "stops": stops_ctx,
+    }
+    unique_cites = list(dict.fromkeys(citations)) or ["Expedition Telemetry"]
+    return bundle, unique_cites
+
+
+def ask_expedition(expedition_id: str, question: str) -> dict[str, Any]:
+    """Answer a follow-up question strictly grounded in an expedition's collected evidence via local aitherzeal-35b."""
+    clean_q = str(question or "").strip()
+    if not clean_q:
+        raise ValueError("Question must not be empty.")
+    doc = get_expedition(expedition_id)
+    if not doc:
+        return {"ok": False, "error": "not_found"}
+
+    bundle, available_citations = _build_grounded_qa_context(doc)
+    micro_url = os.environ.get("AITHER_MICROSCHEDULER_URL", "https://aitheros-microscheduler:8150").strip().rstrip("/")
+    model = _pick_local_model(micro_url)
+    answer_text = ""
+    used_model = model
+
+    prompt = (
+        "You are the AitherNet World Expedition Field Analyst answering a follow-up question from a user.\n"
+        "STRICT GROUNDING RULES:\n"
+        "1. Answer ONLY using the verified evidence in the JSON below.\n"
+        "2. Do NOT hallucinate measurements, dates, names, or facts not present in the evidence.\n"
+        "3. If the collected evidence does not contain the answer, state plainly what is missing and cite what was collected.\n"
+        "4. Be concise (2-5 crisp sentences) and mention the supporting data source(s) (e.g., Open-Meteo, ShadowBroker Sensors, OSM Overpass, Aither-Vision, Wikipedia, AitherSearch).\n\n"
+        f"EXPEDITION EVIDENCE:\n{json.dumps(bundle, ensure_ascii=False)[:5600]}\n\n"
+        f"USER QUESTION: {clean_q[:600]}"
+    )
+
+    try:
+        with httpx.Client(timeout=35.0, verify=False) as client:
+            r = client.post(
+                f"{micro_url}/v1/chat/completions",
+                headers={
+                    "X-Priority": "critical",
+                    "X-Caller-Priority": "0",
+                },
+                json={
+                    "model": model,
+                    "priority": "interactive",
+                    "temperature": 0.2,
+                    "max_tokens": 420,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "Answer strictly from the provided expedition evidence. Never fabricate facts.",
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
+                },
+            )
+            if r.status_code == 200:
+                raw_ans = str(((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                answer_text = _strip_think_blocks(raw_ans)[:1600]
+    except Exception as exc:
+        logger.debug("Grounded Q&A local LLM fallback for %s: %s", expedition_id, exc)
+
+    if not answer_text:
+        used_model = "deterministic-grounded-fallback"
+        stops = doc.get("stops") or []
+        first = stops[0] if stops else {}
+        w = first.get("weather") or {}
+        c = (first.get("sensors") or {}).get("counts") or {}
+        vn = first.get("vision_notes") or []
+        lm_names = ", ".join(str(x.get("name")) for x in (first.get("landmarks") or [])[:4] if x.get("name"))
+        answer_text = (
+            f"Based on collected telemetry for {doc.get('title', expedition_id)} "
+            f"({first.get('display_name') or first.get('query') or 'target'}): "
+            f"live weather reported {w.get('condition', 'unavailable')} ({w.get('temp_c', '—')}°C, clouds {w.get('cloud_cover_pct', '—')}%), "
+            f"ShadowBroker sensors recorded {c.get('commercial_flights', 0)} flights, {c.get('cctv', 0)} CCTV feeds, and {c.get('satellites', 0)} satellites"
+            + (f", mapped landmarks include {lm_names}" if lm_names else "")
+            + (f", and visual scout noted: {vn[0].get('observation', '')[:160]}" if vn else "")
+            + "."
+        )
+
+    qa_entry = {
+        "id": f"qa-{secrets.token_hex(4)}",
+        "ts": _utc_iso(),
+        "question": clean_q[:600],
+        "answer": answer_text,
+        "model": used_model,
+        "citations": available_citations,
+    }
+
+    with _LOCK:
+        latest = get_expedition(expedition_id) or doc
+        qa_list = latest.setdefault("qa_history", [])
+        qa_list.append(qa_entry)
+        if len(qa_list) > 50:
+            latest["qa_history"] = qa_list[-50:]
+        _emit_step(
+            latest,
+            event_type="qa_answered",
+            phase=str(latest.get("phase") or "delivered"),
+            progress_pct=int(latest.get("progress_pct") or 100),
+            message=f"Grounded Q&A answered ({used_model}): {clean_q[:90]}",
+            detail={"qa": qa_entry},
+            persist=True,
+        )
+        qa_count = len(latest.get("qa_history") or [])
+
+    return {
+        "ok": True,
+        "expedition_id": expedition_id,
+        "qa": qa_entry,
+        "qa_count": qa_count,
+    }
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    try:
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        return datetime.fromisoformat(txt).timestamp()
+    except Exception:
+        return None
+
+
+def recover_orphaned_expeditions(*, max_age_minutes: int = _ORPHAN_MAX_AGE_MIN) -> int:
+    """Scan index.json on startup and mark orphaned running/queued expeditions older than max_age_minutes as interrupted."""
+    recovered = 0
+    cutoff = time.time() - max(1, int(max_age_minutes)) * 60.0
+    now_iso = _utc_iso()
+    with _LOCK:
+        idx = _load_index()
+        exps = idx.get("expeditions") or {}
+        changed = False
+        for exp_id, meta in list(exps.items()):
+            if not isinstance(meta, dict):
+                continue
+            if str(meta.get("status") or "") not in ("running", "queued"):
+                continue
+            ts = _parse_iso_ts(meta.get("updated_at")) or _parse_iso_ts(meta.get("created_at"))
+            if ts is not None and ts >= cutoff:
+                continue
+            # Mark orphaned expedition as interrupted in both index and full doc
+            meta["status"] = "interrupted"
+            meta["phase"] = "interrupted"
+            meta["updated_at"] = now_iso
+            meta["error"] = f"Interrupted after backend restart (orphaned >{max_age_minutes}m)"
+            changed = True
+            recovered += 1
+
+            doc = get_expedition(exp_id)
+            if doc and doc.get("status") in ("running", "queued"):
+                doc["status"] = "interrupted"
+                doc["phase"] = "interrupted"
+                doc["updated_at"] = now_iso
+                doc["error"] = meta["error"]
+                doc.setdefault("events", []).append({
+                    "seq": len(doc.get("events") or []) + 1,
+                    "ts": now_iso,
+                    "event_type": "interrupted",
+                    "phase": "interrupted",
+                    "progress_pct": int(doc.get("progress_pct") or 0),
+                    "status": "interrupted",
+                    "stop_index": None,
+                    "message": meta["error"],
+                    "detail": {"recovered_on_startup": True},
+                    "position": doc.get("current_position"),
+                })
+                try:
+                    _atomic_write_json(_data_root() / exp_id / "expedition.json", doc)
+                except Exception as exc:
+                    logger.debug("Failed writing recovered expedition %s: %s", exp_id, exc)
+        if changed:
+            _save_index(idx)
+    if recovered:
+        logger.info("Recovered %d orphaned expedition(s) on startup -> status=interrupted", recovered)
+    return recovered
 
 
 def list_expeditions(*, limit: int = 50) -> dict[str, Any]:
@@ -2463,3 +3996,10 @@ def promote_expedition_to_dossier(expedition_id: str, *, public_base_url: str = 
         sync_globe=True,
         public_base_url=public_base_url or "https://aithernet.aitherium.com",
     )
+
+
+# Automatic crash recovery on module load/startup (marks orphaned >10m running/queued missions as interrupted)
+try:
+    recover_orphaned_expeditions(max_age_minutes=_ORPHAN_MAX_AGE_MIN)
+except Exception as _rec_exc:
+    logger.debug("Startup expedition crash-recovery check skipped: %s", _rec_exc)

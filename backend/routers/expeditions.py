@@ -31,21 +31,26 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from auth import require_public_read_or_local_operator
+from auth import _public_read_routes_enabled, require_public_read_or_local_operator
 from limiter import limiter
 from routers.dossiers import require_dossier_operator
 from services.expedition_renderer import render_expedition_html, render_expedition_markdown
 from services.expedition_service import (
     AGENT_PERSONAS,
     EXPEDITION_PRESETS,
+    ask_expedition,
     build_expeditions_geojson,
+    cancel_expedition,
     delete_expedition,
     dispatch_expedition,
     get_expedition,
     get_expedition_file,
+    get_expedition_world_chunk,
     get_expeditions_status,
+    get_world_chunk,
     list_expeditions,
     promote_expedition_to_dossier,
+    steer_expedition,
     subscribe_expedition,
     trigger_return_pass,
 )
@@ -101,6 +106,24 @@ class ExpeditionDispatchRequest(BaseModel):
     force_weather_retry: bool = Field(default=False)
 
 
+class ExpeditionSteerRequest(BaseModel):
+    instruction: str = Field(default="", max_length=600)
+    directive: str = Field(default="", max_length=600)
+    message: str = Field(default="", max_length=600)
+    priority: str = Field(default="high", max_length=16)
+
+
+class ExpeditionAskRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=600)
+
+
+async def _require_public_ask_or_operator(request: Request) -> None:
+    """Allow public expedition Q&A when SHADOWBROKER_PUBLIC_READ_ROUTES is enabled, else operator auth."""
+    if _public_read_routes_enabled():
+        return
+    await require_dossier_operator(request)
+
+
 # ---------------------------------------------------------------------------
 # Public read-safe routes
 # ---------------------------------------------------------------------------
@@ -127,6 +150,27 @@ async def expeditions_geojson(request: Request) -> dict[str, Any]:
     return await asyncio.to_thread(build_expeditions_geojson)
 
 
+@router.get("/world-chunk", dependencies=[Depends(require_public_read_or_local_operator)])
+@limiter.limit("120/minute")
+async def expeditions_world_chunk(
+    request: Request,
+    lat: float = Query(..., ge=-85.0, le=85.0),
+    lng: float = Query(..., ge=-180.0, le=180.0),
+    cx: int = Query(default=0, ge=-500, le=500),
+    cz: int = Query(default=0, ge=-500, le=500),
+    chunk_m: int = Query(default=240, ge=80, le=600),
+) -> dict[str, Any]:
+    """Real-world 3D procedural chunk (OSM buildings/roads/water/parks/POIs + 9x9 elevation + weather)."""
+    return await asyncio.to_thread(
+        get_world_chunk,
+        lat=lat,
+        lng=lng,
+        cx=cx,
+        cz=cz,
+        chunk_m=chunk_m,
+    )
+
+
 @router.get("", dependencies=[Depends(require_public_read_or_local_operator)])
 @limiter.limit("60/minute")
 async def expeditions_list(
@@ -134,6 +178,30 @@ async def expeditions_list(
     limit: int = Query(default=40, ge=1, le=200),
 ) -> dict[str, Any]:
     return await asyncio.to_thread(list_expeditions, limit=limit)
+
+
+@router.get("/{expedition_id}/world-chunk", dependencies=[Depends(require_public_read_or_local_operator)])
+@limiter.limit("120/minute")
+async def expedition_world_chunk(
+    request: Request,
+    expedition_id: str,
+    cx: int = Query(default=0, ge=-500, le=500),
+    cz: int = Query(default=0, ge=-500, le=500),
+    chunk_m: int = Query(default=240, ge=80, le=600),
+    stop_index: int = Query(default=0, ge=0, le=10),
+) -> dict[str, Any]:
+    """Real-world 3D procedural chunk anchored to an expedition's destination coordinates."""
+    chunk = await asyncio.to_thread(
+        get_expedition_world_chunk,
+        expedition_id,
+        cx=cx,
+        cz=cz,
+        chunk_m=chunk_m,
+        stop_index=stop_index,
+    )
+    if not chunk:
+        raise HTTPException(status_code=404, detail="Expedition not found")
+    return chunk
 
 
 @router.get("/{expedition_id}", dependencies=[Depends(require_public_read_or_local_operator)])
@@ -173,11 +241,11 @@ async def expedition_stream(request: Request, expedition_id: str) -> StreamingRe
                     if seq > sent_seq:
                         sent_seq = seq
                         yield f"event: {ev.get('event_type', 'step')}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                if latest.get("status") in ("completed", "failed"):
+                if latest.get("status") in ("completed", "failed", "cancelled", "interrupted"):
                     yield f"event: done\ndata: {json.dumps({'status': latest.get('status'), 'expedition_id': expedition_id})}\n\n"
                     return
 
-            # 2) Live stream until completed/failed or client disconnects
+            # 2) Live stream until completed/failed/cancelled/interrupted or client disconnects
             while True:
                 if await request.is_disconnected():
                     break
@@ -189,13 +257,13 @@ async def expedition_stream(request: Request, expedition_id: str) -> StreamingRe
                             sent_seq = seq
                         ev_type = str(ev.get("event_type") or "step")
                         yield f"event: {ev_type}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                        if ev_type in ("report_ready", "error") or ev.get("status") in ("completed", "failed"):
+                        if ev_type in ("report_ready", "error", "cancelled", "interrupted") or ev.get("status") in ("completed", "failed", "cancelled", "interrupted"):
                             yield f"event: done\ndata: {json.dumps({'status': ev.get('status'), 'expedition_id': expedition_id})}\n\n"
                             break
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
                     chk = await asyncio.to_thread(get_expedition, expedition_id)
-                    if chk and chk.get("status") in ("completed", "failed"):
+                    if chk and chk.get("status") in ("completed", "failed", "cancelled", "interrupted"):
                         yield f"event: done\ndata: {json.dumps({'status': chk.get('status'), 'expedition_id': expedition_id})}\n\n"
                         break
         finally:
@@ -310,6 +378,45 @@ async def launch_expedition(request: Request, body: ExpeditionDispatchRequest) -
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{expedition_id}/ask", dependencies=[Depends(_require_public_ask_or_operator)])
+@limiter.limit("20/minute")
+async def expedition_ask(request: Request, expedition_id: str, body: ExpeditionAskRequest) -> dict[str, Any]:
+    """Answer a follow-up question strictly grounded in the expedition's collected evidence."""
+    try:
+        res = await asyncio.to_thread(ask_expedition, expedition_id, body.question)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail="Expedition not found")
+    return res
+
+
+@router.post("/{expedition_id}/steer", dependencies=[Depends(require_dossier_operator)])
+@limiter.limit("20/minute")
+async def expedition_steer(request: Request, expedition_id: str, body: ExpeditionSteerRequest) -> dict[str, Any]:
+    """Inject a live steering directive into a running expedition + trigger targeted AitherSearch probe."""
+    instr = (body.instruction or body.directive or body.message or "").strip()
+    if not instr:
+        raise HTTPException(status_code=400, detail="Provide a non-empty steering instruction")
+    try:
+        res = await asyncio.to_thread(steer_expedition, expedition_id, instr, priority=body.priority)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail="Expedition not found")
+    return res
+
+
+@router.post("/{expedition_id}/cancel", dependencies=[Depends(require_dossier_operator)])
+@limiter.limit("20/minute")
+async def expedition_cancel(request: Request, expedition_id: str) -> dict[str, Any]:
+    """Cancel a queued or running expedition cleanly."""
+    res = await asyncio.to_thread(cancel_expedition, expedition_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail="Expedition not found")
+    return res
 
 
 @router.post("/{expedition_id}/retry-pass", dependencies=[Depends(require_dossier_operator)])
