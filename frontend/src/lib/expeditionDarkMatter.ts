@@ -12,6 +12,14 @@ export const EXPEDITION_DM_POSE_EVENT = 'aithernet:expeditions:dm-pose';
 export const EXPEDITION_OPEN_PIP_EVENT = 'aithernet:expeditions:open-pip';
 export const EXPEDITION_FOLLOW_EVENT = 'aithernet:expeditions:follow';
 
+export type DarkMatterHolidayEvent = 'christmas_eve' | 'nye' | 'auto';
+
+export const TIMES_SQUARE_COORDS = {
+  lat: 40.758,
+  lng: -73.9855,
+  label: 'Times Square NYC',
+} as const;
+
 export interface ExpeditionDarkMatterTarget {
   expeditionId: string;
   lat: number;
@@ -20,6 +28,19 @@ export interface ExpeditionDarkMatterTarget {
   agentName?: string;
   label: string;
   accentColor?: string;
+  event?: DarkMatterHolidayEvent;
+  countdown?: number;
+}
+
+export interface ExpeditionHolidayTelemetry {
+  active?: boolean;
+  event?: string;
+  countdownS?: number | null;
+  ballDropped?: boolean;
+  billboards?: number;
+  cabs?: number;
+  snowActive?: boolean;
+  fireworksActive?: boolean;
 }
 
 export interface ExpeditionWalkedPose {
@@ -35,7 +56,37 @@ export interface ExpeditionWalkedPose {
   loadedChunks?: number;
   mode?: '1p' | '3p' | string;
   label?: string;
+  holiday?: ExpeditionHolidayTelemetry;
   ts: number;
+}
+
+/** Return true if coordinates are within ~1.6 km of Times Square (40.7580, -73.9855). */
+export function isNearTimesSquare(lat: number, lng: number): boolean {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  const dLat = (lat - TIMES_SQUARE_COORDS.lat) * 111_320;
+  const dLng =
+    (lng - TIMES_SQUARE_COORDS.lng) *
+    111_320 *
+    Math.cos((TIMES_SQUARE_COORDS.lat * Math.PI) / 180);
+  return Math.hypot(dLat, dLng) <= 1600;
+}
+
+/** Build a ready-to-launch Times Square Christmas Eve / NYE DarkMatter target. */
+export function buildTimesSquareHolidayTarget(
+  event: DarkMatterHolidayEvent = 'christmas_eve',
+  opts?: { twin?: string; agentName?: string; countdown?: number; expeditionId?: string },
+): ExpeditionDarkMatterTarget {
+  return {
+    expeditionId: opts?.expeditionId || '',
+    lat: TIMES_SQUARE_COORDS.lat,
+    lng: TIMES_SQUARE_COORDS.lng,
+    twin: normalizeExpeditionTwin(opts?.twin || 'aither'),
+    agentName: opts?.agentName || 'Aither',
+    label: TIMES_SQUARE_COORDS.label,
+    accentColor: event === 'nye' ? '#f59e0b' : '#22d3ee',
+    event,
+    countdown: opts?.countdown,
+  };
 }
 
 const KNOWN_TWINS = new Set(['aither', 'lyra', 'atlas', 'hera', 'iris']);
@@ -73,6 +124,12 @@ export function buildExpeditionDarkMatterUrl(
   if (target.label) {
     url.searchParams.set('label', target.label.slice(0, 80));
   }
+  if (target.event) {
+    url.searchParams.set('event', target.event);
+  }
+  if (typeof target.countdown === 'number' && Number.isFinite(target.countdown) && target.countdown > 0) {
+    url.searchParams.set('countdown', String(Math.round(target.countdown)));
+  }
   if (opts?.returnOrigin) {
     url.searchParams.set('parent', opts.returnOrigin);
   }
@@ -96,6 +153,26 @@ export function extractWalkedPose(
   const chunkZRaw = payload.chunk_z ?? payload.cz;
   const loadedChunksRaw = payload.loaded_chunks;
 
+  const rawHoliday =
+    payload.holiday && typeof payload.holiday === 'object'
+      ? (payload.holiday as Record<string, unknown>)
+      : null;
+  const holiday: ExpeditionHolidayTelemetry | undefined = rawHoliday
+    ? {
+        active: Boolean(rawHoliday.active),
+        event: typeof rawHoliday.event === 'string' ? rawHoliday.event : undefined,
+        countdownS:
+          typeof rawHoliday.countdown_s === 'number' && Number.isFinite(rawHoliday.countdown_s)
+            ? rawHoliday.countdown_s
+            : null,
+        ballDropped: Boolean(rawHoliday.ball_dropped),
+        billboards: typeof rawHoliday.billboards === 'number' ? rawHoliday.billboards : undefined,
+        cabs: typeof rawHoliday.cabs === 'number' ? rawHoliday.cabs : undefined,
+        snowActive: Boolean(rawHoliday.snow_active),
+        fireworksActive: Boolean(rawHoliday.fireworks_active),
+      }
+    : undefined;
+
   return {
     expeditionId: String(payload.expedition_id || payload.expedition || fallback?.expeditionId || ''),
     twin: normalizeExpeditionTwin(String(payload.twin || payload.handle || fallback?.twin || 'aither')),
@@ -112,6 +189,7 @@ export function extractWalkedPose(
         : undefined,
     mode: typeof payload.mode === 'string' ? payload.mode : undefined,
     label: typeof payload.label === 'string' ? payload.label : undefined,
+    holiday,
     ts: Date.now(),
   };
 }

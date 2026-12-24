@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildExpeditionDarkMatterUrl,
+  buildTimesSquareHolidayTarget,
   DARKMATTER_CORE_ORIGIN,
   extractWalkedPose,
+  isNearTimesSquare,
   normalizeExpeditionTwin,
 } from '@/lib/expeditionDarkMatter';
 import {
@@ -106,6 +108,33 @@ describe('AitherNet Expeditions DarkMatter 3D integration & CSP', () => {
     expect(csp).toContain('frame-src');
     expect(csp).toContain('https://darkmatter-core.agentvs.ai');
     expect(csp).toContain('https://town.aitherium.com');
+  });
+
+  it('builds Times Square Christmas Eve & NYE holiday URLs and proximity detection', () => {
+    expect(isNearTimesSquare(40.758, -73.9855)).toBe(true);
+    expect(isNearTimesSquare(40.7564, -73.9864)).toBe(true);
+    expect(isNearTimesSquare(35.6595, 139.7004)).toBe(false);
+
+    const xmasUrl = new URL(
+      buildExpeditionDarkMatterUrl(buildTimesSquareHolidayTarget('christmas_eve', { twin: 'aither' }), {
+        embed: false,
+      }),
+    );
+    expect(xmasUrl.origin).toBe(DARKMATTER_CORE_ORIGIN);
+    expect(xmasUrl.searchParams.get('event')).toBe('christmas_eve');
+    expect(xmasUrl.searchParams.get('label')).toBe('Times Square NYC');
+    expect(xmasUrl.searchParams.get('embody')).toBe('1');
+
+    const nyeUrl = new URL(
+      buildExpeditionDarkMatterUrl(
+        buildTimesSquareHolidayTarget('nye', { twin: 'lyra', countdown: 10 }),
+        { embed: true },
+      ),
+    );
+    expect(nyeUrl.searchParams.get('event')).toBe('nye');
+    expect(nyeUrl.searchParams.get('countdown')).toBe('10');
+    expect(nyeUrl.searchParams.get('embed')).toBe('1');
+    expect(nyeUrl.searchParams.get('twin')).toBe('lyra');
   });
 
   it('emits https://aithernet.aitherium.com in sitemap.xml', async () => {

@@ -27,7 +27,9 @@ import {
   DARKMATTER_CORE_ORIGIN,
   dispatchExpeditionDmPose,
   extractWalkedPose,
+  isNearTimesSquare,
   normalizeExpeditionTwin,
+  type DarkMatterHolidayEvent,
   type ExpeditionDarkMatterTarget,
   type ExpeditionWalkedPose,
 } from '@/lib/expeditionDarkMatter';
@@ -99,6 +101,16 @@ export default function DarkMatterPipPanel({
   const [expanded, setExpanded] = useState(false);
   const [liveWalkPose, setLiveWalkPose] = useState<ExpeditionWalkedPose | null>(null);
   const [viewMode, setViewMode] = useState<'1p' | '3p'>('3p');
+  const [holidayEvent, setHolidayEvent] = useState<'christmas_eve' | 'nye'>(
+    expedition?.event === 'nye' ? 'nye' : 'christmas_eve',
+  );
+  const showTimesSquareControls = Boolean(
+    isExpedition &&
+      expedition &&
+      (expedition.event ||
+        isNearTimesSquare(expedition.lat, expedition.lng) ||
+        liveWalkPose?.holiday?.active),
+  );
 
   const initialPinRef = useRef(pin);
   const initialExpeditionRef = useRef(expedition);
@@ -137,13 +149,40 @@ export default function DarkMatterPipPanel({
 
   const fullTabUrl = useMemo(() => {
     if (isExpedition && expedition) {
-      return buildExpeditionDarkMatterUrl(expedition, { embed: false, returnOrigin });
+      return buildExpeditionDarkMatterUrl(
+        showTimesSquareControls ? { ...expedition, event: holidayEvent } : expedition,
+        { embed: false, returnOrigin },
+      );
     }
     if (isHearth) {
       return buildHearth3DUrl({ returnOrigin });
     }
     return buildDarkMatterWorldUrl(pin!, { explore: true, returnOrigin });
-  }, [isExpedition, expedition, isHearth, pin, returnOrigin]);
+  }, [isExpedition, expedition, showTimesSquareControls, holidayEvent, isHearth, pin, returnOrigin]);
+
+  const sendHolidayEvent = (
+    nextEvent: DarkMatterHolidayEvent,
+    opts?: { triggerCountdown?: boolean; countdownSeconds?: number },
+  ) => {
+    if (nextEvent === 'christmas_eve' || nextEvent === 'nye') {
+      setHolidayEvent(nextEvent);
+    }
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          type: 'dm:setEvent',
+          event: nextEvent,
+          ...(opts?.triggerCountdown ? { triggerCountdown: true } : {}),
+          ...(typeof opts?.countdownSeconds === 'number'
+            ? { countdownSeconds: opts.countdownSeconds }
+            : {}),
+        },
+        DARKMATTER_CORE_ORIGIN,
+      );
+    } catch {
+      /* ignore postMessage restriction */
+    }
+  };
 
   // Inbound postMessage bridge (dm:pose / dm:reaction) with strict origin validation
   useEffect(() => {
@@ -167,6 +206,9 @@ export default function DarkMatterPipPanel({
             if (walked.mode === '1p' || walked.mode === '3p') {
               setViewMode(walked.mode);
             }
+            if (walked.holiday?.event === 'christmas_eve' || walked.holiday?.event === 'nye') {
+              setHolidayEvent(walked.holiday.event);
+            }
             onExpeditionPoseFromPip?.(walked);
             dispatchExpeditionDmPose(walked);
           }
@@ -179,12 +221,15 @@ export default function DarkMatterPipPanel({
     return () => window.removeEventListener('message', onMessage);
   }, [isHearth, isExpedition, expedition, onPoseFromPip, onExpeditionPoseFromPip, onReactionFromPip]);
 
-  // Outbound dm:setExpedition / dm:setCoords sync when expedition target changes
+  // Outbound dm:setExpedition / dm:setCoords / dm:setEvent sync when expedition target changes
   useEffect(() => {
     if (!isExpedition || !expedition) return;
-    const key = `${expedition.expeditionId}:${expedition.lat.toFixed(4)},${expedition.lng.toFixed(4)}:${expedition.twin}`;
+    const key = `${expedition.expeditionId}:${expedition.lat.toFixed(4)},${expedition.lng.toFixed(4)}:${expedition.twin}:${expedition.event || ''}:${expedition.countdown || ''}`;
     if (key === lastExpKeyRef.current) return;
     lastExpKeyRef.current = key;
+    if (expedition.event === 'christmas_eve' || expedition.event === 'nye') {
+      setHolidayEvent(expedition.event);
+    }
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     try {
@@ -200,6 +245,7 @@ export default function DarkMatterPipPanel({
           label: expedition.label,
           embody: true,
           explore: true,
+          ...(expedition.event ? { event: expedition.event } : {}),
         },
         DARKMATTER_CORE_ORIGIN,
       );
@@ -214,6 +260,18 @@ export default function DarkMatterPipPanel({
         },
         DARKMATTER_CORE_ORIGIN,
       );
+      if (expedition.event) {
+        win.postMessage(
+          {
+            type: 'dm:setEvent',
+            event: expedition.event,
+            ...(expedition.countdown
+              ? { triggerCountdown: true, countdownSeconds: expedition.countdown }
+              : {}),
+          },
+          DARKMATTER_CORE_ORIGIN,
+        );
+      }
     } catch {
       /* ignore postMessage restriction */
     }
@@ -422,6 +480,59 @@ export default function DarkMatterPipPanel({
           </button>
         </div>
       </div>
+
+      {showTimesSquareControls && (
+        <div
+          data-testid="darkmatter-pip-holiday-controls"
+          className="flex items-center justify-between gap-1.5 px-2.5 py-1 bg-[#090C14] border-b border-cyan-500/25 shrink-0"
+        >
+          <span className="text-[8.5px] font-bold tracking-[0.14em] uppercase text-amber-200/90 truncate">
+            TIMES SQUARE LIVE
+            {liveWalkPose?.holiday?.fireworksActive
+              ? ' · 2027 FIREWORKS'
+              : liveWalkPose?.holiday?.snowActive
+                ? ' · SNOWFALL'
+                : ''}
+          </span>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              data-testid="pip-event-christmas-eve-btn"
+              onClick={() => sendHolidayEvent('christmas_eve')}
+              className={`px-1.5 py-0.5 rounded border text-[8.5px] font-bold uppercase tracking-wider cursor-pointer transition-colors ${
+                holidayEvent === 'christmas_eve'
+                  ? 'border-emerald-400/75 bg-emerald-500/25 text-emerald-100'
+                  : 'border-white/15 bg-white/5 text-zinc-300 hover:border-emerald-400/50 hover:text-emerald-200'
+              }`}
+            >
+              Christmas Eve
+            </button>
+            <button
+              type="button"
+              data-testid="pip-event-nye-btn"
+              onClick={() => sendHolidayEvent('nye')}
+              className={`px-1.5 py-0.5 rounded border text-[8.5px] font-bold uppercase tracking-wider cursor-pointer transition-colors ${
+                holidayEvent === 'nye'
+                  ? 'border-amber-400/75 bg-amber-500/25 text-amber-100'
+                  : 'border-white/15 bg-white/5 text-zinc-300 hover:border-amber-400/50 hover:text-amber-200'
+              }`}
+            >
+              NYE
+            </button>
+            <button
+              type="button"
+              data-testid="pip-event-drop-ball-btn"
+              onClick={() =>
+                sendHolidayEvent('nye', { triggerCountdown: true, countdownSeconds: 10 })
+              }
+              className="px-1.5 py-0.5 rounded border border-fuchsia-400/70 bg-fuchsia-500/20 text-[8.5px] font-bold uppercase tracking-wider text-fuchsia-100 hover:bg-fuchsia-500/32 cursor-pointer transition-colors"
+              title="Trigger 10-second live NYE Crystal Ball Drop & 2027 Fireworks"
+            >
+              Drop Ball (10s)
+            </button>
+          </div>
+        </div>
+      )}
 
       <iframe
         ref={iframeRef}

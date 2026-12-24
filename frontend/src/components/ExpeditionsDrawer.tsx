@@ -47,9 +47,11 @@ import {
 import DarkMatterPipPanel from '@/components/map/DarkMatterPipPanel';
 import {
   buildExpeditionDarkMatterUrl,
+  buildTimesSquareHolidayTarget,
   dispatchFollowExpedition,
   dispatchOpenExpeditionPip,
   normalizeExpeditionTwin,
+  TIMES_SQUARE_COORDS,
   type ExpeditionDarkMatterTarget,
 } from '@/lib/expeditionDarkMatter';
 
@@ -1050,6 +1052,87 @@ export function ExpeditionsWorkspace({
         {/* TAB 1: DISPATCH */}
         {tab === 'dispatch' && (
           <div className="space-y-5">
+            {/* Featured Times Square Live 3D: Christmas Eve & NYE Quick-Experience Banner */}
+            <div
+              data-testid="times-square-holiday-banner"
+              className="relative overflow-hidden rounded-lg border border-amber-400/45 bg-gradient-to-br from-[#121024] via-[#0B1222] to-[#0B1B18] p-4 shadow-[0_0_28px_rgba(245,158,11,0.14)] space-y-3"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 font-mono text-[9px] font-bold tracking-[0.16em] uppercase text-amber-200">
+                      <Sparkles className="w-3 h-3 text-amber-300" />
+                      FEATURED LIVE 3D WORLD
+                    </span>
+                    <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-emerald-200">
+                      DEC 24 · SNOW &amp; BALL DROP
+                    </span>
+                  </div>
+                  <h3 className="text-sm sm:text-base font-bold text-white tracking-tight">
+                    Times Square Live 3D: Christmas Eve &amp; NYE
+                  </h3>
+                  <p className="text-[11px] text-zinc-300 leading-relaxed max-w-2xl">
+                    Step directly into Aither&rsquo;s embodied VRM body at Broadway &amp; 7th Ave:
+                    glowing jumbotrons, illuminated ruby TKTS steps, Duffy Square Christmas tree,
+                    drifting snow, NYC yellow cabs, and the live One Times Square 2027 Ball Drop &amp;
+                    fireworks.
+                  </p>
+                </div>
+                {onFlyTo && (
+                  <button
+                    type="button"
+                    onClick={() => onFlyTo(TIMES_SQUARE_COORDS.lat, TIMES_SQUARE_COORDS.lng, 15)}
+                    className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-1 font-mono text-[9.5px] text-zinc-200 hover:border-cyan-400/50 hover:text-white cursor-pointer shrink-0"
+                    title="Fly globe to Times Square NYC"
+                  >
+                    <Globe className="w-3 h-3 text-cyan-300" /> Fly Globe
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={buildExpeditionDarkMatterUrl(
+                    buildTimesSquareHolidayTarget('christmas_eve', { twin: agentPersona }),
+                    { embed: false },
+                  )}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="ts-walk-christmas-eve-btn"
+                  className="inline-flex items-center gap-1.5 rounded border border-emerald-400/70 bg-emerald-500/20 px-3 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-100 hover:bg-emerald-500/32 transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
+                  Walk Christmas Eve (3D)
+                </a>
+                <a
+                  href={buildExpeditionDarkMatterUrl(
+                    buildTimesSquareHolidayTarget('nye', { twin: agentPersona, countdown: 10 }),
+                    { embed: false },
+                  )}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="ts-experience-nye-btn"
+                  className="inline-flex items-center gap-1.5 rounded border border-amber-400/70 bg-amber-500/20 px-3 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-amber-100 hover:bg-amber-500/32 transition-colors"
+                >
+                  <Radio className="w-3.5 h-3.5 text-amber-300" />
+                  Experience NYE Ball Drop (3D)
+                </a>
+                <button
+                  type="button"
+                  data-testid="ts-inline-bodycam-btn"
+                  onClick={() =>
+                    openBodyCamPip(
+                      buildTimesSquareHolidayTarget('christmas_eve', { twin: agentPersona }),
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded border border-cyan-400/65 bg-cyan-500/18 px-3 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-cyan-100 hover:bg-cyan-500/30 cursor-pointer transition-colors"
+                >
+                  <Video className="w-3.5 h-3.5 text-cyan-300" />
+                  Inline 3D Body Cam
+                </button>
+              </div>
+            </div>
+
             <form
               onSubmit={handleLaunchCustom}
               className="rounded-lg border border-white/10 bg-[#0C0E13] p-4 space-y-3.5"
