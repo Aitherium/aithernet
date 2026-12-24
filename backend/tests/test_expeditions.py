@@ -15,7 +15,12 @@ from services.expedition_renderer import render_expedition_html, render_expediti
 
 
 def test_expedition_presets_and_personas_nonempty() -> None:
-    assert len(svc.EXPEDITION_PRESETS) >= 6
+    assert len(svc.EXPEDITION_PRESETS) >= 7
+    assert svc.EXPEDITION_PRESETS[0]["id"] == "times-square-holiday"
+    assert svc.EXPEDITION_PRESETS[0]["agent_persona"] == "aither"
+    assert svc.EXPEDITION_PRESETS[0]["focus"] == "urban_marvel"
+    assert abs(svc.EXPEDITION_PRESETS[0]["stops"][0]["lat"] - 40.7580) < 1e-4
+    assert abs(svc.EXPEDITION_PRESETS[0]["stops"][0]["lng"] - (-73.9855)) < 1e-4
     assert any(p["id"] == "bailong-elevator" for p in svc.EXPEDITION_PRESETS)
     assert any(len(p["stops"]) >= 3 for p in svc.EXPEDITION_PRESETS)
     assert "aither" in svc.AGENT_PERSONAS

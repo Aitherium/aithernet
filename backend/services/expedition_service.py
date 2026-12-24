@@ -149,6 +149,23 @@ AGENT_PERSONAS: dict[str, dict[str, str]] = {
 
 EXPEDITION_PRESETS: list[dict[str, Any]] = [
     {
+        "id": "times-square-holiday",
+        "title": "Times Square NYC — Christmas Eve & NYE Live",
+        "category": "Live Holiday 3D",
+        "tagline": "Walk Times Square in real-time 3D: neon jumbotrons, One Times Square Crystal Ball Drop, TKTS red steps, falling snow & NYC yellow cabs.",
+        "focus": "urban_marvel",
+        "agent_persona": "aither",
+        "event": "auto",
+        "stops": [
+            {
+                "query": "Times Square, Manhattan, New York City, USA",
+                "lat": 40.7580,
+                "lng": -73.9855,
+                "note": "Live Christmas Eve snowfall & New Year's Eve 2027 Crystal Ball Drop in Midtown Manhattan.",
+            }
+        ],
+    },
+    {
         "id": "bailong-elevator",
         "title": "Bailong Elevator — Zhangjiajie Cliff Face",
         "category": "Human vs. Nature",
