@@ -108,6 +108,7 @@ function isSensitiveProxyPath(pathSegments: string[]): boolean {
     const sub2 = pathSegments[2] || '';
     const isPublicAwstack =
       sub === 'status' ||
+      sub === 'world-trust' ||
       (sub === 'seal' && sub2 === 'pubkey') ||
       sub === 'awnest' ||
       (sub === 'awnboard' && (sub2 === 'gate' || sub2 === 'admit')) ||

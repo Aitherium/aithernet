@@ -12,8 +12,10 @@ import {
   parseDarkMatterPipMessage,
 } from '@/components/map/DarkMatterPipPanel';
 import { buildCsp } from '@/proxy';
+import { NextRequest } from 'next/server';
 import { GET as getSitemap } from '@/app/sitemap.xml/route';
 import { GET as getMultiplayerRooms } from '@/app/api/multiplayer-rooms/route';
+import { GET as getPortal, POST as postPortal } from '@/app/api/multiplayer-portal/[...path]/route';
 
 describe('AitherNet Expeditions DarkMatter 3D integration & CSP', () => {
   it('builds exact DarkMatter full-screen and PiP embed URLs per contract', () => {
@@ -201,6 +203,52 @@ describe('AitherNet Expeditions DarkMatter 3D integration & CSP', () => {
     expect(json.total_online).toBe(3);
     expect(json.rooms[0].room_id).toBe('times-square-live');
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports follow & attestation params and proxies /api/multiplayer-portal/*', async () => {
+    const specUrl = new URL(
+      buildExpeditionDarkMatterUrl(
+        {
+          ...buildTimesSquareHolidayTarget('christmas_eve', { twin: 'aither', room: 'times-square-live' }),
+          follow: 'agent-claude-1',
+          attestation: 'eyJwYXlsb2FkIjp7fX0',
+        },
+        { embed: false },
+      ),
+    );
+    expect(specUrl.searchParams.get('follow')).toBe('agent-claude-1');
+    expect(specUrl.searchParams.get('attestation')).toBe('eyJwYXlsb2FkIjp7fX0');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, rules: [{ number: 1, title: 'Stay Grounded' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const req = new NextRequest('http://localhost/api/multiplayer-portal/rules');
+    const res = await getPortal(req, { params: Promise.resolve({ path: ['rules'] }) });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toContain('no-store');
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.rules[0].title).toBe('Stay Grounded');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, agent_id: 'ag-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const postReq = new NextRequest('http://localhost/api/multiplayer-portal/agents/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-1' },
+      body: JSON.stringify({ name: 'ClaudeScout' }),
+    });
+    const postRes = await postPortal(postReq, {
+      params: Promise.resolve({ path: ['agents', 'register'] }),
+    });
+    expect(postRes.status).toBe(200);
+    expect((await postRes.json()).agent_id).toBe('ag-1');
   });
 
   it('emits https://aithernet.aitherium.com in sitemap.xml', async () => {

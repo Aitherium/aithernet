@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bot,
   Camera,
   Check,
   CheckCircle2,
@@ -47,6 +48,7 @@ import {
   type ExpeditionSummaryItem,
 } from '@/components/map/ExpeditionsMapLayer';
 import DarkMatterPipPanel from '@/components/map/DarkMatterPipPanel';
+import ExpeditionsAgentPortalTab from '@/components/ExpeditionsAgentPortalTab';
 import {
   buildExpeditionDarkMatterUrl,
   buildTimesSquareHolidayTarget,
@@ -333,7 +335,7 @@ export function ExpeditionsWorkspace({
   initialExpeditionId?: string;
   standalone?: boolean;
 }) {
-  const [tab, setTab] = useState<'dispatch' | 'live' | 'ledger'>(
+  const [tab, setTab] = useState<'dispatch' | 'live' | 'crowd' | 'ledger'>(
     initialExpeditionId ? 'live' : 'dispatch',
   );
   const [presets, setPresets] = useState<ExpeditionPreset[]>([]);
@@ -1005,6 +1007,7 @@ export function ExpeditionsWorkspace({
         {(
           [
             { id: 'dispatch', label: 'Dispatch Agent', icon: Send },
+            { id: 'crowd', label: 'NYC Crowd & Agents', icon: Users },
             { id: 'live', label: activeDoc?.status === 'running' ? `Watch Live (${activeDoc.progress_pct}%)` : 'Tracker & Report', icon: Radio },
             { id: 'ledger', label: `All Expeditions (${expeditions.length})`, icon: Layers },
           ] as const
@@ -1189,6 +1192,15 @@ export function ExpeditionsWorkspace({
                 >
                   <Video className="w-3.5 h-3.5 text-cyan-300" />
                   Inline 3D Body Cam
+                </button>
+                <button
+                  type="button"
+                  data-testid="ts-connect-your-agent-btn"
+                  onClick={() => setTab('crowd')}
+                  className="inline-flex items-center gap-1.5 rounded border border-violet-400/75 bg-violet-500/22 px-3 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-violet-100 hover:bg-violet-500/35 cursor-pointer transition-colors"
+                >
+                  <Bot className="w-3.5 h-3.5 text-violet-300" />
+                  Connect Your Agent
                 </button>
                 <button
                   type="button"
@@ -1484,7 +1496,12 @@ export function ExpeditionsWorkspace({
           </div>
         )}
 
-        {/* TAB 2: LIVE TRACKER & DELIVERED FIELD REPORT */}
+        {/* TAB 2: NYC CROWD & EXTERNAL AGENTS PORTAL */}
+        {tab === 'crowd' && (
+          <ExpeditionsAgentPortalTab onOpenBodyCamPip={openBodyCamPip} />
+        )}
+
+        {/* TAB 3: LIVE TRACKER & DELIVERED FIELD REPORT */}
         {tab === 'live' && (
           <div className="space-y-4">
             {!activeDoc ? (

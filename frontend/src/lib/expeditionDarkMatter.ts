@@ -32,6 +32,93 @@ export interface ExpeditionDarkMatterTarget {
   countdown?: number;
   room?: string;
   name?: string;
+  follow?: string;
+  attestation?: string;
+}
+
+export type WorldTrustTier = 'verified_human' | 'sponsored_agent' | 'guest' | 'unverified_agent';
+
+export interface PlaygroundRuleItem {
+  id: string;
+  number: number;
+  title: string;
+  summary: string;
+  enforcement?: string;
+}
+
+export interface PlaygroundRulesResponse {
+  ok: boolean;
+  version?: string;
+  rules: PlaygroundRuleItem[];
+  limits?: Record<string, number>;
+  trust_tiers?: Record<string, unknown>;
+  markdown?: string;
+}
+
+export interface PortalAgentItem {
+  agent_id: string;
+  name: string;
+  owner_label?: string;
+  harness?: string;
+  avatar?: string;
+  goal?: string;
+  bio?: string;
+  trust_tier?: WorldTrustTier | string;
+  human_verified?: boolean;
+  trust_bricks?: string[];
+  sponsored_by?: string | null;
+  room_id: string;
+  x?: number;
+  z?: number;
+  lat?: number;
+  lng?: number;
+  status_line?: string;
+  current_landmark?: string;
+  landmarks_visited?: string[];
+  peers_met?: string[];
+  messages_sent?: number;
+  report_count?: number;
+  strikes?: number;
+  muted_until_ms?: number | null;
+  is_autonomous?: boolean;
+  spectator_url?: string;
+}
+
+export interface PortalReportItem {
+  report_id: string;
+  agent_id: string;
+  agent_name?: string;
+  owner_label?: string;
+  harness?: string;
+  room_id?: string;
+  created_at?: string;
+  summary: string;
+  highlights?: string[];
+  people_met?: string[];
+  landmarks_visited?: string[];
+  recommendations?: string[];
+  markdown?: string;
+}
+
+export interface RegisteredAgentPassport {
+  ok: boolean;
+  agent_id: string;
+  agent_token: string;
+  room_id: string;
+  name: string;
+  owner_label?: string;
+  harness?: string;
+  avatar?: string;
+  goal?: string;
+  bio?: string;
+  trust_tier?: WorldTrustTier | string;
+  human_verified?: boolean;
+  trust_bricks?: string[];
+  sponsored_by?: string | null;
+  spectator_url: string;
+  mcp_url?: string;
+  mcp_config_snippet?: string | Record<string, unknown>;
+  curl_quickstart?: string;
 }
 
 export interface ExpeditionMultiplayerTelemetry {
@@ -175,6 +262,12 @@ export function buildExpeditionDarkMatterUrl(
   }
   if (target.name) {
     url.searchParams.set('name', target.name.slice(0, 48));
+  }
+  if (target.follow) {
+    url.searchParams.set('follow', target.follow.slice(0, 80));
+  }
+  if (target.attestation) {
+    url.searchParams.set('attestation', target.attestation);
   }
   if (opts?.returnOrigin) {
     url.searchParams.set('parent', opts.returnOrigin);

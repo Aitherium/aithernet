@@ -85,6 +85,7 @@ function isPrivilegedApiPath(pathname: string): boolean {
     path === '/api/awstack' ||
     (path.startsWith('/api/awstack/') &&
       path !== '/api/awstack/status' &&
+      !path.startsWith('/api/awstack/world-trust') &&
       path !== '/api/awstack/seal/pubkey' &&
       !path.startsWith('/api/awstack/awnest/') &&
       !path.startsWith('/api/awstack/awnboard/gate/') &&
