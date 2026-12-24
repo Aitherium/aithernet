@@ -93,6 +93,9 @@ function isSensitiveProxyPath(pathSegments: string[]): boolean {
       sub === 'presets' ||
       sub === 'status' ||
       sub === 'geojson' ||
+      sub === 'world-chunk' ||
+      sub2 === 'world-chunk' ||
+      sub2 === 'ask' ||
       sub2 === 'stream' ||
       sub2 === 'report.md' ||
       sub2 === 'report.html' ||

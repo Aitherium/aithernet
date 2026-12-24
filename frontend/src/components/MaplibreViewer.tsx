@@ -225,6 +225,10 @@ import {
   type AitherNearbyPoi,
 } from '@/lib/aitherGeoPins';
 import DarkMatterPipPanel from '@/components/map/DarkMatterPipPanel';
+import {
+  EXPEDITION_OPEN_PIP_EVENT,
+  type ExpeditionDarkMatterTarget,
+} from '@/lib/expeditionDarkMatter';
 import { useOwnerPrivateWorlds } from '@/components/map/hooks/useOwnerPrivateWorlds';
 import OwnerPrivateWorldsLayer, {
   OwnerPrivateWorldPopupBody,
@@ -479,6 +483,7 @@ const MaplibreViewer = ({
   onSarAoiDropped,
   sarAoiListVersion,
   terrain3D,
+  onEnableTerrain3D,
   agentDropMode,
   agentDropHandle,
   onAgentDropHandleChange,
@@ -1389,18 +1394,31 @@ const MaplibreViewer = ({
   const [pipTwinHandle, setPipTwinHandle] = useState<string | null>(null);
   const [hearthPipOpen, setHearthPipOpen] = useState(false);
   const [hearthPipSummary, setHearthPipSummary] = useState<HearthSpatialSummary | null>(null);
+  const [expeditionPipTarget, setExpeditionPipTarget] = useState<ExpeditionDarkMatterTarget | null>(null);
 
   useEffect(() => {
     const onOpenHearthPip = (ev: Event) => {
       const detail = (ev as CustomEvent<{ summary?: HearthSpatialSummary | null }>).detail;
       setPipTwinHandle(null);
+      setExpeditionPipTarget(null);
       if (detail && 'summary' in detail) {
         setHearthPipSummary(detail.summary ?? null);
       }
       setHearthPipOpen(true);
     };
+    const onOpenExpeditionPip = (ev: Event) => {
+      const detail = (ev as CustomEvent<ExpeditionDarkMatterTarget>).detail;
+      if (!detail || !Number.isFinite(detail.lat) || !Number.isFinite(detail.lng)) return;
+      setHearthPipOpen(false);
+      setPipTwinHandle(null);
+      setExpeditionPipTarget(detail);
+    };
     window.addEventListener(AITHER_HEARTH_OPEN_PIP_EVENT, onOpenHearthPip);
-    return () => window.removeEventListener(AITHER_HEARTH_OPEN_PIP_EVENT, onOpenHearthPip);
+    window.addEventListener(EXPEDITION_OPEN_PIP_EVENT, onOpenExpeditionPip);
+    return () => {
+      window.removeEventListener(AITHER_HEARTH_OPEN_PIP_EVENT, onOpenHearthPip);
+      window.removeEventListener(EXPEDITION_OPEN_PIP_EVENT, onOpenExpeditionPip);
+    };
   }, []);
   const [lastPipCommand, setLastPipCommand] = useState<{
     handle: string;
@@ -4742,7 +4760,15 @@ const MaplibreViewer = ({
         {/* Autonomous Global World Agent Expeditions Visualizer */}
         <ExpeditionsMapLayer
           visible
+          mapRef={mapRef}
+          terrain3D={terrain3D}
+          onEnableTerrain3D={onEnableTerrain3D}
           onOpenExpedition={onOpenExpedition}
+          onOpenDarkMatterPip={(target) => {
+            setHearthPipOpen(false);
+            setPipTwinHandle(null);
+            setExpeditionPipTarget(target);
+          }}
         />
 
         {/* Authenticated owner-only Private Workspaces, Family Spaces & Hearth twins (0 pins when anonymous) */}
@@ -7759,8 +7785,14 @@ const MaplibreViewer = ({
           </Marker>
         )}
 
-        {/* Inline docked live 3D DarkMatter Agent Cam PiP OR Owner-Only 3D Hearth Interior PiP */}
-        {hearthPipOpen ? (
+        {/* Inline docked live 3D DarkMatter Agent Cam PiP, Expedition Body Cam PiP, OR Owner-Only 3D Hearth Interior PiP */}
+        {expeditionPipTarget ? (
+          <DarkMatterPipPanel
+            mode="expedition"
+            expedition={expeditionPipTarget}
+            onClose={() => setExpeditionPipTarget(null)}
+          />
+        ) : hearthPipOpen ? (
           <DarkMatterPipPanel
             mode="hearth"
             hearthSummary={ownerPrivateWorlds.hearthSummary ?? hearthPipSummary}

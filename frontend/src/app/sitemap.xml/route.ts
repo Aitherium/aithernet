@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 
 export const dynamic = 'force-dynamic';
 
-const SITE_ORIGIN = 'https://shadowbroker.aitherium.com';
+const SITE_ORIGIN = 'https://aithernet.aitherium.com';
 
 const SITEMAP_PATHS: ReadonlyArray<{
   path: string;

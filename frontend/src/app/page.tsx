@@ -729,6 +729,7 @@ function DashboardInner() {
             }}
             sarAoiListVersion={sarAoiListVersion}
             terrain3D={terrain3D}
+            onEnableTerrain3D={() => setTerrain3D(true)}
             agentDropMode={agentDropMode}
             agentDropHandle={agentDropHandle}
             onAgentDropHandleChange={setAgentDropHandle}

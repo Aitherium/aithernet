@@ -1469,6 +1469,7 @@ export interface MaplibreViewerProps {
   sarAoiListVersion?: number;
   /** Enable AWS Terrarium 3D terrain relief + extruded OpenMapTiles buildings. */
   terrain3D?: boolean;
+  onEnableTerrain3D?: () => void;
   /** Crosshair mode to drop an Aither Twin onto any (lat, lng) on Earth. */
   agentDropMode?: boolean;
   agentDropHandle?: string;

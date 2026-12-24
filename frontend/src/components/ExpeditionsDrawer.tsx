@@ -11,6 +11,7 @@ import {
   Crosshair,
   Download,
   ExternalLink,
+  Eye,
   FileCheck2,
   FileLock2,
   FileText,
@@ -19,6 +20,7 @@ import {
   Layers,
   Loader2,
   MapPin,
+  MessageSquare,
   Navigation,
   Package,
   Plane,
@@ -26,10 +28,13 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Satellite,
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
+  Video,
   Volume2,
   Wind,
   X,
@@ -39,6 +44,14 @@ import {
   EXPEDITIONS_REFRESH_EVENT,
   type ExpeditionSummaryItem,
 } from '@/components/map/ExpeditionsMapLayer';
+import DarkMatterPipPanel from '@/components/map/DarkMatterPipPanel';
+import {
+  buildExpeditionDarkMatterUrl,
+  dispatchFollowExpedition,
+  dispatchOpenExpeditionPip,
+  normalizeExpeditionTwin,
+  type ExpeditionDarkMatterTarget,
+} from '@/lib/expeditionDarkMatter';
 
 export interface ExpeditionPickedCoords {
   lat: number;
@@ -94,7 +107,39 @@ interface ExpeditionStopDetail {
   wikipedia?: Array<{ title: string; description?: string; extract?: string; url?: string; dist_km?: number | null }>;
   web_intel?: Array<{ title: string; url?: string; snippet?: string; source?: string }>;
   photos?: Array<{ title: string; url: string; thumb_url?: string; source?: string; page_url?: string }>;
+  satellite?: {
+    tile_url?: string;
+    wide_url?: string;
+    zoom?: number;
+    x?: number;
+    y?: number;
+    provider?: string;
+  };
+  vision_notes?: Array<{
+    source_type?: string;
+    title?: string;
+    image_url?: string;
+    observation: string;
+    model?: string;
+    verified?: boolean;
+  }>;
   microsec?: { available?: boolean; risk_score?: number; severity?: string; exec_us?: number; proof_sha256?: string };
+}
+
+interface ExpeditionSteeringDirective {
+  id?: string;
+  ts?: string;
+  instruction: string;
+  probe_results?: Array<{ title?: string; url?: string; snippet?: string }>;
+}
+
+interface ExpeditionQaItem {
+  id?: string;
+  ts?: string;
+  question: string;
+  answer: string;
+  model?: string;
+  citations?: string[];
 }
 
 interface ExpeditionDetailDoc {
@@ -108,7 +153,7 @@ interface ExpeditionDetailDoc {
   agent_color: string;
   focus: string;
   radius_km: number;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'interrupted' | 'cancelled';
   phase: string;
   progress_pct: number;
   created_at: string;
@@ -126,6 +171,8 @@ interface ExpeditionDetailDoc {
   };
   stops: ExpeditionStopDetail[];
   events: ExpeditionEventItem[];
+  steering_directives?: ExpeditionSteeringDirective[];
+  qa_history?: ExpeditionQaItem[];
   report?: {
     headline?: string;
     subtitle?: string;
@@ -311,6 +358,13 @@ export function ExpeditionsWorkspace({
   const [needsKey, setNeedsKey] = useState(false);
   const [adminKey, setAdminKey] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+  const [commsInput, setCommsInput] = useState('');
+  const [commsBusy, setCommsBusy] = useState(false);
+  const [liveSubAgents, setLiveSubAgents] = useState<
+    Record<string, { status: string; summary?: string }>
+  >({});
+  const [standalonePipTarget, setStandalonePipTarget] =
+    useState<ExpeditionDarkMatterTarget | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -419,11 +473,23 @@ export function ExpeditionsWorkspace({
               }
             : prev,
         );
+        const detailSubAgents = (
+          payload.detail as { sub_agents?: Record<string, { status: string; summary?: string }> } | undefined
+        )?.sub_agents;
+        if (detailSubAgents && typeof detailSubAgents === 'object') {
+          setLiveSubAgents((prev) => ({ ...prev, ...detailSubAgents }));
+        }
         // Refresh full document on major discovery/completion milestones
         if (
-          ['discovery', 'weather_hold', 'phase_completed', 'report_ready', 'error'].includes(
-            payload.event_type,
-          )
+          [
+            'discovery',
+            'weather_hold',
+            'phase_completed',
+            'steered',
+            'cancelled',
+            'report_ready',
+            'error',
+          ].includes(payload.event_type)
         ) {
           void loadDetail(selectedId);
           void loadPresetsAndList();
@@ -438,10 +504,13 @@ export function ExpeditionsWorkspace({
       'queued',
       'phase_started',
       'agent_position',
+      'sub_agent_status',
       'weather_hold',
       'return_pass',
       'discovery',
       'phase_completed',
+      'steered',
+      'cancelled',
       'report_ready',
       'error',
       'step',
@@ -648,6 +717,138 @@ export function ExpeditionsWorkspace({
     }
   };
 
+  const handleCancelExpedition = async (eid: string) => {
+    setActionBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(`${API_BASE}/api/expeditions/${encodeURIComponent(eid)}/cancel`, {
+        method: 'POST',
+        headers: buildAuthHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403) {
+        setNeedsKey(true);
+        setErrorMsg('Operator authorization required to cancel a running expedition.');
+        return;
+      }
+      if (!res.ok) {
+        setErrorMsg(String(data?.detail || 'Cancel request failed'));
+        return;
+      }
+      setNoticeMsg('Expedition cancellation sent.');
+      void loadDetail(eid);
+      void loadPresetsAndList();
+      notifyMapRefresh();
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSteerOrAsk = async (e?: React.FormEvent, presetQuestion?: string) => {
+    if (e) e.preventDefault();
+    if (!activeDoc) return;
+    const text = (presetQuestion ?? commsInput).trim();
+    if (!text) return;
+
+    const isRunning = activeDoc.status === 'running' || activeDoc.status === 'queued';
+    setCommsBusy(true);
+    setErrorMsg('');
+    try {
+      if (isRunning) {
+        const res = await fetch(
+          `${API_BASE}/api/expeditions/${encodeURIComponent(activeDoc.expedition_id)}/steer`,
+          {
+            method: 'POST',
+            headers: buildAuthHeaders(),
+            body: JSON.stringify({ instruction: text }),
+          },
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          setNeedsKey(true);
+          setErrorMsg('Operator authorization required to steer a live expedition.');
+          return;
+        }
+        if (!res.ok) {
+          setErrorMsg(String(data?.detail || data?.error || `Steer failed (${res.status})`));
+          return;
+        }
+        setCommsInput('');
+        setNoticeMsg(`Steering directive transmitted to ${activeDoc.agent_name}.`);
+        if (data?.directive) {
+          setActiveDoc((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  steering_directives: [...(prev.steering_directives || []), data.directive],
+                }
+              : prev,
+          );
+        }
+        void loadDetail(activeDoc.expedition_id);
+      } else {
+        const res = await fetch(
+          `${API_BASE}/api/expeditions/${encodeURIComponent(activeDoc.expedition_id)}/ask`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ question: text }),
+          },
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorMsg(String(data?.detail || data?.error || `Ask failed (${res.status})`));
+          return;
+        }
+        setCommsInput('');
+        if (data?.qa) {
+          setActiveDoc((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  qa_history: [...(prev.qa_history || []), data.qa],
+                }
+              : prev,
+          );
+        } else {
+          void loadDetail(activeDoc.expedition_id);
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Comms request failed');
+    } finally {
+      setCommsBusy(false);
+    }
+  };
+
+  const openBodyCamPip = useCallback(
+    (target: ExpeditionDarkMatterTarget) => {
+      if (standalone) {
+        setStandalonePipTarget(target);
+      } else {
+        dispatchOpenExpeditionPip(target);
+      }
+    },
+    [standalone],
+  );
+
+  const primaryDmTarget = useMemo<ExpeditionDarkMatterTarget | null>(() => {
+    if (!activeDoc) return null;
+    const firstStop = (activeDoc.stops || []).find((s) => s.lat != null && s.lng != null);
+    const lat = firstStop?.lat ?? activeDoc.current_position?.lat ?? null;
+    const lng = firstStop?.lng ?? activeDoc.current_position?.lng ?? null;
+    if (lat == null || lng == null) return null;
+    return {
+      expeditionId: activeDoc.expedition_id,
+      lat,
+      lng,
+      twin: normalizeExpeditionTwin(activeDoc.agent_persona),
+      agentName: activeDoc.agent_name,
+      label: firstStop?.display_name || activeDoc.destination_label || activeDoc.title,
+      accentColor: activeDoc.agent_color || '#22d3ee',
+    };
+  }, [activeDoc]);
+
   const copyShareUrl = (eid: string) => {
     const url = `${window.location.origin}/expeditions/${encodeURIComponent(eid)}`;
     void navigator.clipboard?.writeText(url);
@@ -666,6 +867,55 @@ export function ExpeditionsWorkspace({
       }
     }
     return out;
+  }, [activeDoc]);
+
+  const visionCaptureSummary = useMemo(() => {
+    if (!activeDoc) return { satellites: [], cctvs: [], notes: [] };
+    const satellites: Array<{
+      stopName: string;
+      tileUrl: string;
+      wideUrl?: string;
+      zoom?: number;
+      provider?: string;
+    }> = [];
+    const cctvs: Array<{
+      stopName: string;
+      name: string;
+      dist_km: number;
+      source?: string;
+      url?: string;
+    }> = [];
+    const notes: Array<{
+      stopName: string;
+      source_type?: string;
+      title?: string;
+      image_url?: string;
+      observation: string;
+      model?: string;
+      verified?: boolean;
+    }> = [];
+
+    for (const st of activeDoc.stops || []) {
+      const stopName = st.display_name || st.query;
+      if (st.satellite?.tile_url) {
+        satellites.push({
+          stopName,
+          tileUrl: st.satellite.tile_url,
+          wideUrl: st.satellite.wide_url,
+          zoom: st.satellite.zoom,
+          provider: st.satellite.provider,
+        });
+      }
+      for (const cam of (st.sensors?.nearest_cctv || []).slice(0, 3)) {
+        cctvs.push({ stopName, ...cam });
+      }
+      for (const vn of st.vision_notes || []) {
+        if (vn.observation) {
+          notes.push({ stopName, ...vn });
+        }
+      }
+    }
+    return { satellites, cctvs, notes };
   }, [activeDoc]);
 
   return (
@@ -1133,6 +1383,40 @@ export function ExpeditionsWorkspace({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {primaryDmTarget && (
+                        <>
+                          <a
+                            href={buildExpeditionDarkMatterUrl(primaryDmTarget, { embed: false })}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            data-testid="mission-inhabit-darkmatter-btn"
+                            className="inline-flex items-center gap-1 rounded border border-violet-400/65 bg-violet-500/20 px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-violet-100 hover:bg-violet-500/32 transition-colors"
+                          >
+                            <Sparkles className="w-3 h-3 text-violet-300" /> Inhabit Agent in 3D (DarkMatter)
+                          </a>
+                          <button
+                            type="button"
+                            data-testid="mission-bodycam-pip-btn"
+                            onClick={() => openBodyCamPip(primaryDmTarget)}
+                            className="inline-flex items-center gap-1 rounded border border-emerald-400/55 bg-emerald-500/15 px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+                          >
+                            <Video className="w-3 h-3" /> Live 3D Body Cam (PiP)
+                          </button>
+                        </>
+                      )}
+                      {!standalone && (
+                        <button
+                          type="button"
+                          data-testid="mission-follow-3d-btn"
+                          onClick={() => {
+                            dispatchFollowExpedition(activeDoc.expedition_id);
+                            onClose?.();
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-cyan-400/55 bg-cyan-500/15 px-2 py-1 font-mono text-[10px] font-bold uppercase text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+                        >
+                          <Camera className="w-3 h-3" /> Follow Agent (3D)
+                        </button>
+                      )}
                       {activeDoc.stops[0]?.lat != null && activeDoc.stops[0]?.lng != null && onFlyTo && (
                         <button
                           type="button"
@@ -1154,7 +1438,17 @@ export function ExpeditionsWorkspace({
                         )}
                         Share Link
                       </button>
-                      {activeDoc.status !== 'running' && (
+                      {activeDoc.status === 'running' || activeDoc.status === 'queued' ? (
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleCancelExpedition(activeDoc.expedition_id)}
+                          className="inline-flex items-center gap-1 rounded border border-red-400/50 bg-red-500/15 px-2 py-1 font-mono text-[10px] text-red-200 hover:bg-red-500/25 cursor-pointer"
+                          title="Cancel running expedition"
+                        >
+                          <Square className="w-3 h-3" /> Cancel
+                        </button>
+                      ) : (
                         <button
                           type="button"
                           disabled={actionBusy}
@@ -1211,6 +1505,175 @@ export function ExpeditionsWorkspace({
                       );
                     })}
                   </div>
+                    {/* Parallel Sub-Scout Status Badges (when live) */}
+                    {(activeDoc.status === 'running' || activeDoc.status === 'queued') &&
+                      Object.keys(liveSubAgents).length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <span className="font-mono text-[9px] uppercase tracking-wider text-zinc-500">
+                            SUB-SCOUTS:
+                          </span>
+                          {Object.entries(liveSubAgents).map(([k, v]) => (
+                            <span
+                              key={k}
+                              className={`rounded-full border px-2 py-0.5 font-mono text-[9px] uppercase ${
+                                v.status === 'active'
+                                  ? 'border-cyan-400/70 bg-cyan-500/18 text-cyan-200 animate-pulse'
+                                  : v.status === 'done'
+                                    ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                                    : 'border-white/15 bg-white/5 text-zinc-400'
+                              }`}
+                            >
+                              {k}: {v.status}
+                              {v.summary ? ` · ${v.summary}` : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                </div>
+
+                {/* LIVE AGENT COMMS: MID-MISSION STEER OR GROUNDED REPORT Q&A */}
+                <div
+                  data-testid="expedition-steer-ask-bar"
+                  className="rounded-lg border border-cyan-500/30 bg-[#0C0E13] p-3.5 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-mono text-[10px] font-bold tracking-[0.16em] uppercase text-cyan-300">
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      {activeDoc.status === 'running' || activeDoc.status === 'queued'
+                        ? `LIVE AGENT COMMS · STEER ${activeDoc.agent_name.toUpperCase()} MID-MISSION`
+                        : `ASK ${activeDoc.agent_name.toUpperCase()} · EVIDENCE-GROUNDED FIELD Q&A`}
+                    </div>
+                    <span className="font-mono text-[9px] text-zinc-500">
+                      {activeDoc.status === 'running' || activeDoc.status === 'queued'
+                        ? 'POST /steer · live directive + AitherSearch probe'
+                        : 'POST /ask · sovereign aitherzeal-35b'}
+                    </span>
+                  </div>
+
+                  <form onSubmit={(e) => void handleSteerOrAsk(e)} className="flex gap-2">
+                    <input
+                      type="text"
+                      data-testid="expedition-comms-input"
+                      value={commsInput}
+                      onChange={(e) => setCommsInput(e.target.value)}
+                      placeholder={
+                        activeDoc.status === 'running' || activeDoc.status === 'queued'
+                          ? 'Send mid-mission steering directive (e.g. Check bridge clearance & local transit)…'
+                          : 'Ask a follow-up question grounded in this expedition’s evidence…'
+                      }
+                      className="flex-1 rounded border border-white/15 bg-[#07080B] px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-cyan-400/60 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      data-testid="expedition-comms-submit"
+                      disabled={commsBusy || !commsInput.trim()}
+                      className="inline-flex items-center gap-1.5 rounded border border-cyan-400/60 bg-cyan-500/20 px-3.5 py-2 font-mono text-[10px] font-bold uppercase tracking-wider text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-50 cursor-pointer"
+                    >
+                      {commsBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      {activeDoc.status === 'running' || activeDoc.status === 'queued'
+                        ? 'Steer'
+                        : 'Ask'}
+                    </button>
+                  </form>
+
+                  {/* Quick 1-click starter questions when completed */}
+                  {activeDoc.status !== 'running' && activeDoc.status !== 'queued' && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        'What stood out most in satellite & visual recon?',
+                        'Summarize live flights, sensors & weather',
+                        'How does human engineering compare to nature here?',
+                      ].map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          disabled={commsBusy}
+                          onClick={() => void handleSteerOrAsk(undefined, q)}
+                          className="rounded-full border border-white/12 bg-white/5 px-2.5 py-0.5 text-[10px] text-zinc-300 hover:border-cyan-400/50 hover:text-cyan-200 cursor-pointer"
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Active Steering Directives Feed */}
+                  {(activeDoc.steering_directives?.length || 0) > 0 && (
+                    <div className="space-y-1.5 border-t border-white/10 pt-2.5">
+                      <div className="font-mono text-[9px] font-bold uppercase tracking-wider text-amber-300">
+                        Injected Mid-Mission Directives ({activeDoc.steering_directives!.length})
+                      </div>
+                      {activeDoc.steering_directives!.map((dir, i) => (
+                        <div
+                          key={dir.id || i}
+                          className="rounded border border-amber-400/30 bg-amber-950/15 px-2.5 py-2 text-xs space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-amber-100">{dir.instruction}</span>
+                            {dir.ts && (
+                              <span className="font-mono text-[9px] text-zinc-500 shrink-0">
+                                {dir.ts.slice(11, 19)}Z
+                              </span>
+                            )}
+                          </div>
+                          {(dir.probe_results?.length || 0) > 0 && (
+                            <div className="text-[10px] text-zinc-400 space-y-0.5">
+                              {dir.probe_results!.slice(0, 2).map((pr, idx) => (
+                                <div key={idx} className="truncate">
+                                  • {pr.title || pr.snippet}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Grounded Q&A History Thread */}
+                  {(activeDoc.qa_history?.length || 0) > 0 && (
+                    <div className="space-y-2 border-t border-white/10 pt-2.5 max-h-64 overflow-y-auto pr-1">
+                      <div className="font-mono text-[9px] font-bold uppercase tracking-wider text-emerald-300">
+                        Grounded Q&amp;A Thread ({activeDoc.qa_history!.length})
+                      </div>
+                      {activeDoc.qa_history!.map((qa, i) => (
+                        <div
+                          key={qa.id || i}
+                          className="rounded border border-white/10 bg-[#07080B] p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="text-xs font-semibold text-cyan-200">
+                              Q: {qa.question}
+                            </div>
+                            {qa.model && (
+                              <span className="font-mono text-[9px] text-zinc-500 shrink-0">
+                                {qa.model}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-zinc-200 leading-relaxed whitespace-pre-line">
+                            {qa.answer}
+                          </p>
+                          {(qa.citations?.length || 0) > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {qa.citations!.map((cit, ci) => (
+                                <span
+                                  key={ci}
+                                  className="rounded border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[9px] text-emerald-200"
+                                >
+                                  {cit}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Live Chronological Agent Feed */}
@@ -1365,6 +1828,168 @@ export function ExpeditionsWorkspace({
                       </div>
                     </div>
 
+                    {/* Vision AI & Satellite Capture Section */}
+                    {(visionCaptureSummary.satellites.length > 0 ||
+                      visionCaptureSummary.notes.length > 0 ||
+                      visionCaptureSummary.cctvs.length > 0) && (
+                      <div
+                        data-testid="expedition-vision-satellite-section"
+                        className="rounded-lg border border-cyan-500/30 bg-[#0C0E13] p-3.5 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                            <Eye className="w-3.5 h-3.5" />
+                            Vision AI &amp; Satellite Capture (aither-vision · ESRI World Imagery)
+                          </div>
+                          <span className="font-mono text-[9px] text-zinc-500">
+                            {visionCaptureSummary.satellites.length} SAT ·{' '}
+                            {visionCaptureSummary.cctvs.length} CCTV ·{' '}
+                            {visionCaptureSummary.notes.length} VISION NOTES
+                          </span>
+                        </div>
+
+                        {/* Satellite Tiles */}
+                        {visionCaptureSummary.satellites.length > 0 && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {visionCaptureSummary.satellites.map((sat, idx) => (
+                              <div
+                                key={idx}
+                                className="rounded border border-white/10 bg-[#07080B] overflow-hidden"
+                              >
+                                <div className="grid grid-cols-2 gap-0.5 bg-black">
+                                  <a
+                                    href={sat.tileUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="relative block"
+                                    title="Open high-res ESRI satellite tile"
+                                  >
+                                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                                    <img
+                                      src={sat.tileUrl}
+                                      alt={`Satellite close-up of ${sat.stopName}`}
+                                      loading="lazy"
+                                      className="h-32 w-full object-cover"
+                                    />
+                                    <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[8.5px] text-cyan-200">
+                                      Z{sat.zoom ?? 16} CLOSE
+                                    </span>
+                                  </a>
+                                  {sat.wideUrl ? (
+                                    <a
+                                      href={sat.wideUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="relative block"
+                                      title="Open wide-area ESRI satellite tile"
+                                    >
+                                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                                      <img
+                                        src={sat.wideUrl}
+                                        alt={`Wide satellite view of ${sat.stopName}`}
+                                        loading="lazy"
+                                        className="h-32 w-full object-cover"
+                                      />
+                                      <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[8.5px] text-emerald-200">
+                                        WIDE CONTEXT
+                                      </span>
+                                    </a>
+                                  ) : (
+                                    <div className="flex items-center justify-center h-32 bg-[#090B0F] font-mono text-[9px] text-zinc-500">
+                                      <Satellite className="w-4 h-4 mr-1 text-cyan-400" />
+                                      ORBITAL LOCK
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 font-mono text-[9.5px]">
+                                  <span className="text-zinc-200 truncate">{sat.stopName}</span>
+                                  <span className="text-zinc-500 shrink-0">
+                                    {sat.provider || 'ESRI World Imagery'}
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Aither-Vision Observations */}
+                        {visionCaptureSummary.notes.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="font-mono text-[9.5px] font-bold uppercase tracking-wider text-violet-300">
+                              Aither-Vision AI Observations
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {visionCaptureSummary.notes.map((vn, idx) => (
+                                <div
+                                  key={idx}
+                                  className="rounded border border-violet-400/25 bg-[#07080B] p-2.5 flex gap-2.5"
+                                >
+                                  {vn.image_url && (
+                                    <a
+                                      href={vn.image_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="shrink-0"
+                                    >
+                                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                                      <img
+                                        src={vn.image_url}
+                                        alt={vn.title || 'Vision frame'}
+                                        loading="lazy"
+                                        className="h-14 w-14 rounded object-cover border border-white/10"
+                                      />
+                                    </a>
+                                  )}
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="rounded bg-violet-500/20 border border-violet-400/40 px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-violet-200">
+                                        {vn.source_type || 'vision'}
+                                      </span>
+                                      {vn.verified && (
+                                        <span className="rounded bg-emerald-500/15 border border-emerald-400/40 px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-emerald-200">
+                                          VERIFIED
+                                        </span>
+                                      )}
+                                      <span className="font-mono text-[9px] text-zinc-500 truncate">
+                                        {vn.title || vn.stopName}
+                                      </span>
+                                    </div>
+                                    <p className="text-[11px] text-zinc-200 leading-relaxed">
+                                      {vn.observation}
+                                    </p>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Nearest Live CCTV Previews */}
+                        {visionCaptureSummary.cctvs.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="font-mono text-[9.5px] font-bold uppercase tracking-wider text-emerald-300">
+                              Nearest Live ShadowBroker CCTV Feeds
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {visionCaptureSummary.cctvs.map((cam, idx) => (
+                                <a
+                                  key={idx}
+                                  href={cam.url || '#'}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 rounded border border-white/12 bg-[#07080B] px-2.5 py-1 font-mono text-[10px] text-zinc-200 hover:border-cyan-400/50 hover:text-cyan-200"
+                                >
+                                  <Video className="w-3 h-3 text-emerald-400 shrink-0" />
+                                  <span className="truncate max-w-[200px]">{cam.name}</span>
+                                  <span className="text-zinc-500">{cam.dist_km}km</span>
+                                </a>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {/* Visual Evidence Photo Gallery */}
                     {allPhotos.length > 0 && (
                       <div className="rounded-lg border border-white/10 bg-[#0C0E13] p-3.5 space-y-2.5">
@@ -1459,6 +2084,50 @@ export function ExpeditionsWorkspace({
                               <span className="rounded border border-emerald-400/40 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] text-emerald-200">
                                 PASS {st.pass_count} · {w.condition || st.status.toUpperCase()}
                               </span>
+                            )}
+                            {st.lat != null && st.lng != null && (
+                              <>
+                                <a
+                                  href={buildExpeditionDarkMatterUrl(
+                                    {
+                                      expeditionId: activeDoc.expedition_id,
+                                      lat: st.lat,
+                                      lng: st.lng,
+                                      twin: normalizeExpeditionTwin(activeDoc.agent_persona),
+                                      agentName: activeDoc.agent_name,
+                                      label: st.display_name || st.query,
+                                      accentColor: activeDoc.agent_color,
+                                    },
+                                    { embed: false },
+                                  )}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  data-testid={`stop-${idx}-inhabit-darkmatter-btn`}
+                                  className="inline-flex items-center gap-1 rounded border border-violet-400/65 bg-violet-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-violet-100 hover:bg-violet-500/32"
+                                >
+                                  <Sparkles className="w-3 h-3 text-violet-300" />
+                                  Inhabit Agent in 3D (DarkMatter)
+                                </a>
+                                <button
+                                  type="button"
+                                  data-testid={`stop-${idx}-bodycam-pip-btn`}
+                                  onClick={() =>
+                                    openBodyCamPip({
+                                      expeditionId: activeDoc.expedition_id,
+                                      lat: st.lat!,
+                                      lng: st.lng!,
+                                      twin: normalizeExpeditionTwin(activeDoc.agent_persona),
+                                      agentName: activeDoc.agent_name,
+                                      label: st.display_name || st.query,
+                                      accentColor: activeDoc.agent_color,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded border border-emerald-400/55 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+                                >
+                                  <Video className="w-3 h-3" />
+                                  Live 3D Body Cam (PiP)
+                                </button>
+                              </>
                             )}
                             {st.lat != null && st.lng != null && onFlyTo && (
                               <button
@@ -1633,6 +2302,48 @@ export function ExpeditionsWorkspace({
                         )}
                         {exp.status === 'completed' ? 'Report' : 'Watch'}
                       </button>
+                      {exp.stops_preview[0]?.lat != null && exp.stops_preview[0]?.lng != null && (
+                        <>
+                          <a
+                            href={buildExpeditionDarkMatterUrl(
+                              {
+                                expeditionId: exp.expedition_id,
+                                lat: exp.stops_preview[0].lat,
+                                lng: exp.stops_preview[0].lng,
+                                twin: normalizeExpeditionTwin(exp.agent_persona),
+                                agentName: exp.agent_name,
+                                label: exp.stops_preview[0].display_name || exp.destination_label || exp.title,
+                                accentColor: exp.agent_color,
+                              },
+                              { embed: false },
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="rounded border border-violet-400/50 bg-violet-500/15 p-1.5 text-violet-200 hover:bg-violet-500/25"
+                            title="Inhabit Agent in 3D (DarkMatter)"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openBodyCamPip({
+                                expeditionId: exp.expedition_id,
+                                lat: exp.stops_preview[0].lat!,
+                                lng: exp.stops_preview[0].lng!,
+                                twin: normalizeExpeditionTwin(exp.agent_persona),
+                                agentName: exp.agent_name,
+                                label: exp.stops_preview[0].display_name || exp.destination_label || exp.title,
+                                accentColor: exp.agent_color,
+                              })
+                            }
+                            className="rounded border border-emerald-400/50 bg-emerald-500/15 p-1.5 text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+                            title="Live 3D Body Cam (PiP)"
+                          >
+                            <Video className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
                       {exp.stops_preview[0]?.lat != null && exp.stops_preview[0]?.lng != null && onFlyTo && (
                         <button
                           type="button"
@@ -1667,6 +2378,15 @@ export function ExpeditionsWorkspace({
           </div>
         )}
       </div>
+
+      {/* Standalone page docked DarkMatter 3D Body Cam PiP */}
+      {standalone && standalonePipTarget && (
+        <DarkMatterPipPanel
+          mode="expedition"
+          expedition={standalonePipTarget}
+          onClose={() => setStandalonePipTarget(null)}
+        />
+      )}
     </div>
   );
 }

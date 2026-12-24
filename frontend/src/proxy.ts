@@ -35,7 +35,7 @@ export function buildCsp(nonce: string, strictScripts = false): string {
     "object-src 'none'",
     "worker-src 'self' blob:",
     "child-src 'self' blob:",
-    "frame-src 'self' https://town.aitherium.com https://video.ibm.com https://ustream.tv https://www.ustream.tv https://t.me",
+    "frame-src 'self' https://town.aitherium.com https://darkmatter-core.agentvs.ai https://video.ibm.com https://ustream.tv https://www.ustream.tv https://t.me",
     "media-src 'self' blob:",
     // Aitherium surfaces (Veil at aitherium.com / app.aitherium.com) frame the
     // board as a window; everything else stays refused. CSP replaces

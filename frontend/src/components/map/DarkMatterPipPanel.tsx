@@ -3,16 +3,18 @@
 /**
  * Inline live 3D DarkMatter Agent Cam PiP / Split-Pane docked inside ShadowBroker Earth.
  *
- * Embeds `https://town.aitherium.com/?twin=...&lat=...&lng=...&explore=1&embed=1`
- * (authorized by `frame-src https://town.aitherium.com` in `src/proxy.ts` and
- * `frame-ancestors https://shadowbroker.aitherium.com` on `town.aitherium.com`),
- * with strict origin-checked bidirectional `postMessage` sync:
- *   - Outbound -> DarkMatter: `dm:selectTwin`, `dm:setCoords`, `dm:command`
- *   - Inbound  <- DarkMatter: `dm:pose`, `dm:reaction`
+ * Supports three modes:
+ *   1. `twin`       — embeds `https://town.aitherium.com/?twin=...&lat=...&lng=...&explore=1&embed=1`
+ *   2. `hearth`     — embeds `https://town.aitherium.com/?mode=hearth&embed=1`
+ *   3. `expedition` — embeds `https://darkmatter-core.agentvs.ai/?expedition=...&lat=...&lng=...&twin=...&embody=1&explore=1&embed=1&label=...`
+ *
+ * Strict origin-checked bidirectional `postMessage` sync:
+ *   - Outbound -> DarkMatter: `dm:selectTwin`, `dm:setExpedition`, `dm:setCoords`, `dm:command`
+ *   - Inbound  <- DarkMatter: `dm:pose`, `dm:reaction` (forwarded live onto the globe)
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ExternalLink, Home, Maximize2, Minimize2, Sparkles, X } from 'lucide-react';
+import { Compass, ExternalLink, Home, Maximize2, Minimize2, Sparkles, X } from 'lucide-react';
 import {
   buildDarkMatterWorldUrl,
   districtColor,
@@ -20,36 +22,62 @@ import {
   type AitherGeoPin,
 } from '@/lib/aitherGeoPins';
 import { buildHearth3DUrl, type HearthSpatialSummary } from '@/lib/aitherHearth';
+import {
+  buildExpeditionDarkMatterUrl,
+  DARKMATTER_CORE_ORIGIN,
+  dispatchExpeditionDmPose,
+  extractWalkedPose,
+  normalizeExpeditionTwin,
+  type ExpeditionDarkMatterTarget,
+  type ExpeditionWalkedPose,
+} from '@/lib/expeditionDarkMatter';
 
 export const DARKMATTER_TOWN_ORIGIN = 'https://town.aitherium.com';
+export { DARKMATTER_CORE_ORIGIN };
+
+const ALLOWED_DARKMATTER_ORIGINS = new Set<string>([
+  DARKMATTER_TOWN_ORIGIN,
+  DARKMATTER_CORE_ORIGIN,
+]);
 
 export type DarkMatterInboundMessage =
-  | { type: 'dm:pose'; payload: Record<string, unknown> }
-  | { type: 'dm:reaction'; payload: Record<string, unknown> };
+  | { type: 'dm:ready'; origin: string; payload: Record<string, unknown> }
+  | { type: 'dm:pose'; origin: string; payload: Record<string, unknown> }
+  | { type: 'dm:reaction'; origin: string; payload: Record<string, unknown> };
 
 /** Strictly validate origin + message shape for DarkMatter PiP postMessage events. */
 export function parseDarkMatterPipMessage(
   origin: string,
   data: unknown,
+  expectedOrigin?: string,
 ): DarkMatterInboundMessage | null {
-  if (origin !== DARKMATTER_TOWN_ORIGIN) return null;
+  if (expectedOrigin) {
+    if (origin !== expectedOrigin) return null;
+  } else if (!ALLOWED_DARKMATTER_ORIGINS.has(origin)) {
+    return null;
+  }
   if (!data || typeof data !== 'object') return null;
   const obj = data as Record<string, unknown>;
+  if (obj.type === 'dm:ready') {
+    return { type: 'dm:ready', origin, payload: obj };
+  }
   if (obj.type === 'dm:pose') {
-    return { type: 'dm:pose', payload: obj };
+    return { type: 'dm:pose', origin, payload: obj };
   }
   if (obj.type === 'dm:reaction') {
-    return { type: 'dm:reaction', payload: obj };
+    return { type: 'dm:reaction', origin, payload: obj };
   }
   return null;
 }
 
 export interface DarkMatterPipPanelProps {
-  mode?: 'twin' | 'hearth';
+  mode?: 'twin' | 'hearth' | 'expedition';
   pin?: AitherGeoPin;
+  expedition?: ExpeditionDarkMatterTarget | null;
   hearthSummary?: HearthSpatialSummary | null;
   lastCommand?: { handle: string; command: AitherActiveCommand; nonce: number } | null;
   onPoseFromPip?: (payload: Record<string, unknown>) => void;
+  onExpeditionPoseFromPip?: (pose: ExpeditionWalkedPose) => void;
   onReactionFromPip?: (payload: Record<string, unknown>) => void;
   onClose: () => void;
 }
@@ -57,62 +85,143 @@ export interface DarkMatterPipPanelProps {
 export default function DarkMatterPipPanel({
   mode = 'twin',
   pin,
+  expedition,
   hearthSummary,
   lastCommand,
   onPoseFromPip,
+  onExpeditionPoseFromPip,
   onReactionFromPip,
   onClose,
 }: DarkMatterPipPanelProps) {
-  const isHearth = mode === 'hearth' || !pin;
+  const isExpedition = mode === 'expedition' && Boolean(expedition);
+  const isHearth = !isExpedition && (mode === 'hearth' || !pin);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [liveWalkPose, setLiveWalkPose] = useState<ExpeditionWalkedPose | null>(null);
+  const [viewMode, setViewMode] = useState<'1p' | '3p'>('3p');
+
   const initialPinRef = useRef(pin);
+  const initialExpeditionRef = useRef(expedition);
   const lastTwinRef = useRef(pin?.handle ?? '');
   const lastCoordsRef = useRef(pin ? `${pin.lat.toFixed(4)},${pin.lng.toFixed(4)}` : '');
+  const lastExpKeyRef = useRef(
+    expedition
+      ? `${expedition.expeditionId}:${expedition.lat.toFixed(4)},${expedition.lng.toFixed(4)}:${expedition.twin}`
+      : '',
+  );
   const lastCmdNonceRef = useRef<number>(0);
 
-  const accent = isHearth ? '#f59e0b' : districtColor(pin.district);
+  const accent = isExpedition
+    ? expedition?.accentColor || '#22d3ee'
+    : isHearth
+      ? '#f59e0b'
+      : districtColor(pin!.district);
   const returnOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
 
-  const initialEmbedUrl = useMemo(
-    () =>
-      isHearth
-        ? buildHearth3DUrl({ embed: true, returnOrigin })
-        : buildDarkMatterWorldUrl(initialPinRef.current!, {
-            explore: true,
-            embed: true,
-            returnOrigin,
-          }),
-    [isHearth, returnOrigin],
-  );
+  const initialEmbedUrl = useMemo(() => {
+    if (isExpedition && initialExpeditionRef.current) {
+      return buildExpeditionDarkMatterUrl(initialExpeditionRef.current, {
+        embed: true,
+        returnOrigin,
+      });
+    }
+    if (isHearth) {
+      return buildHearth3DUrl({ embed: true, returnOrigin });
+    }
+    return buildDarkMatterWorldUrl(initialPinRef.current!, {
+      explore: true,
+      embed: true,
+      returnOrigin,
+    });
+  }, [isExpedition, isHearth, returnOrigin]);
 
-  const fullTabUrl = useMemo(
-    () =>
-      isHearth
-        ? buildHearth3DUrl({ returnOrigin })
-        : buildDarkMatterWorldUrl(pin!, { explore: true, returnOrigin }),
-    [isHearth, pin, returnOrigin],
-  );
+  const fullTabUrl = useMemo(() => {
+    if (isExpedition && expedition) {
+      return buildExpeditionDarkMatterUrl(expedition, { embed: false, returnOrigin });
+    }
+    if (isHearth) {
+      return buildHearth3DUrl({ returnOrigin });
+    }
+    return buildDarkMatterWorldUrl(pin!, { explore: true, returnOrigin });
+  }, [isExpedition, expedition, isHearth, pin, returnOrigin]);
 
-  // Inbound postMessage bridge (dm:pose / dm:reaction from town.aitherium.com)
+  // Inbound postMessage bridge (dm:pose / dm:reaction) with strict origin validation
   useEffect(() => {
     if (isHearth) return;
+    const expectedOrigin = isExpedition ? DARKMATTER_CORE_ORIGIN : DARKMATTER_TOWN_ORIGIN;
     const onMessage = (ev: MessageEvent) => {
-      const parsed = parseDarkMatterPipMessage(ev.origin, ev.data);
+      const parsed = parseDarkMatterPipMessage(ev.origin, ev.data, expectedOrigin);
       if (!parsed) return;
-      if (parsed.type === 'dm:pose') {
+      if (parsed.type === 'dm:ready') {
+        const readyMode = parsed.payload.mode === '1p' ? '1p' : parsed.payload.mode === '3p' ? '3p' : null;
+        if (readyMode) setViewMode(readyMode);
+      } else if (parsed.type === 'dm:pose') {
         onPoseFromPip?.(parsed.payload);
+        if (isExpedition && expedition) {
+          const walked = extractWalkedPose(parsed.payload, {
+            expeditionId: expedition.expeditionId,
+            twin: expedition.twin,
+          });
+          if (walked) {
+            setLiveWalkPose(walked);
+            if (walked.mode === '1p' || walked.mode === '3p') {
+              setViewMode(walked.mode);
+            }
+            onExpeditionPoseFromPip?.(walked);
+            dispatchExpeditionDmPose(walked);
+          }
+        }
       } else if (parsed.type === 'dm:reaction') {
         onReactionFromPip?.(parsed.payload);
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [isHearth, onPoseFromPip, onReactionFromPip]);
+  }, [isHearth, isExpedition, expedition, onPoseFromPip, onExpeditionPoseFromPip, onReactionFromPip]);
+
+  // Outbound dm:setExpedition / dm:setCoords sync when expedition target changes
+  useEffect(() => {
+    if (!isExpedition || !expedition) return;
+    const key = `${expedition.expeditionId}:${expedition.lat.toFixed(4)},${expedition.lng.toFixed(4)}:${expedition.twin}`;
+    if (key === lastExpKeyRef.current) return;
+    lastExpKeyRef.current = key;
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      const twin = normalizeExpeditionTwin(expedition.twin);
+      win.postMessage(
+        {
+          type: 'dm:setExpedition',
+          expedition: expedition.expeditionId,
+          expedition_id: expedition.expeditionId,
+          lat: expedition.lat,
+          lng: expedition.lng,
+          twin,
+          label: expedition.label,
+          embody: true,
+          explore: true,
+        },
+        DARKMATTER_CORE_ORIGIN,
+      );
+      win.postMessage(
+        {
+          type: 'dm:setCoords',
+          expedition_id: expedition.expeditionId,
+          lat: expedition.lat,
+          lng: expedition.lng,
+          twin,
+          label: expedition.label,
+        },
+        DARKMATTER_CORE_ORIGIN,
+      );
+    } catch {
+      /* ignore postMessage restriction */
+    }
+  }, [isExpedition, expedition]);
 
   // Outbound dm:selectTwin / dm:setCoords sync when twin or coordinates change
   useEffect(() => {
-    if (isHearth || !pin) return;
+    if (isHearth || isExpedition || !pin) return;
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     if (pin.handle !== lastTwinRef.current) {
@@ -154,11 +263,11 @@ export default function DarkMatterPipPanel({
         /* ignore postMessage restriction */
       }
     }
-  }, [isHearth, pin]);
+  }, [isHearth, isExpedition, pin]);
 
   // Outbound dm:command sync when user dispatches a mission from ShadowBroker Earth
   useEffect(() => {
-    if (isHearth || !pin) return;
+    if (isHearth || isExpedition || !pin) return;
     if (!lastCommand || lastCommand.nonce === lastCmdNonceRef.current) return;
     if (lastCommand.handle !== pin.handle) return;
     lastCmdNonceRef.current = lastCommand.nonce;
@@ -180,16 +289,18 @@ export default function DarkMatterPipPanel({
     } catch {
       /* ignore postMessage restriction */
     }
-  }, [isHearth, lastCommand, pin]);
+  }, [isHearth, isExpedition, lastCommand, pin]);
+
+  const pipModeAttr = isExpedition ? 'expedition' : isHearth ? 'hearth' : 'twin';
 
   return (
     <div
       data-testid="darkmatter-pip-panel"
-      data-pip-mode={isHearth ? 'hearth' : 'twin'}
-      className="fixed bottom-16 right-4 z-[8550] flex flex-col rounded-lg overflow-hidden bg-[#07080B]/95 backdrop-blur-md shadow-[0_20px_54px_rgba(0,0,0,0.92)] font-mono transition-all duration-200"
+      data-pip-mode={pipModeAttr}
+      className="fixed bottom-16 right-4 z-[9350] flex flex-col rounded-lg overflow-hidden bg-[#07080B]/95 backdrop-blur-md shadow-[0_20px_54px_rgba(0,0,0,0.92)] font-mono transition-all duration-200"
       style={{
-        width: expanded ? 'min(52vw, 680px)' : 'min(92vw, 420px)',
-        height: expanded ? 'min(62vh, 460px)' : '278px',
+        width: expanded ? 'min(58vw, 760px)' : 'min(92vw, 440px)',
+        height: expanded ? 'min(68vh, 520px)' : '304px',
         border: `1px solid ${accent}88`,
       }}
     >
@@ -198,7 +309,28 @@ export default function DarkMatterPipPanel({
         style={{ borderColor: `${accent}33` }}
       >
         <div className="flex items-center gap-1.5 min-w-0">
-          {isHearth ? (
+          {isExpedition && expedition ? (
+            <>
+              <Compass size={11} style={{ color: accent }} className="shrink-0" />
+              <span
+                data-testid="expedition-pip-header"
+                className="text-[10px] font-bold tracking-[0.12em] uppercase text-cyan-200 truncate"
+              >
+                3D BODY CAM · {expedition.agentName || normalizeExpeditionTwin(expedition.twin)}
+              </span>
+              <span className="text-[9px] text-zinc-400 truncate hidden sm:inline">
+                {expedition.label}
+              </span>
+              {liveWalkPose && (
+                <span className="px-1 py-[0.5px] rounded bg-emerald-500/15 border border-emerald-400/40 text-[8.5px] text-emerald-200 shrink-0">
+                  {liveWalkPose.lat.toFixed(4)}, {liveWalkPose.lng.toFixed(4)}
+                  {liveWalkPose.chunkX != null && liveWalkPose.chunkZ != null
+                    ? ` · C(${liveWalkPose.chunkX},${liveWalkPose.chunkZ})`
+                    : ''}
+                </span>
+              )}
+            </>
+          ) : isHearth ? (
             <>
               <Home size={11} style={{ color: accent }} className="shrink-0" />
               <span
@@ -217,21 +349,49 @@ export default function DarkMatterPipPanel({
             <>
               <Sparkles size={11} style={{ color: accent }} className="shrink-0" />
               <span className="text-[10px] font-bold tracking-[0.14em] uppercase text-zinc-100 truncate">
-                3D CAM · @{pin.handle}
+                3D CAM · @{pin!.handle}
               </span>
               <span className="text-[9px] text-zinc-400 truncate hidden sm:inline">
-                {pin.city || `${pin.lat.toFixed(3)}, ${pin.lng.toFixed(3)}`}
+                {pin!.city || `${pin!.lat.toFixed(3)}, ${pin!.lng.toFixed(3)}`}
               </span>
             </>
           )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {isExpedition && (
+            <button
+              type="button"
+              data-testid="darkmatter-pip-pov-toggle"
+              onClick={() => {
+                const nextMode: '1p' | '3p' = viewMode === '3p' ? '1p' : '3p';
+                setViewMode(nextMode);
+                try {
+                  iframeRef.current?.contentWindow?.postMessage(
+                    { type: 'dm:setMode', mode: nextMode },
+                    DARKMATTER_CORE_ORIGIN,
+                  );
+                } catch {
+                  /* ignore */
+                }
+              }}
+              title="Toggle 1st-Person POV vs 3rd-Person Over-Shoulder Camera (V)"
+              className="px-1.5 py-0.5 rounded border border-cyan-400/45 bg-cyan-500/15 text-[9px] font-bold text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+            >
+              {viewMode === '1p' ? '1P POV' : '3P CAM'}
+            </button>
+          )}
           <a
             href={fullTabUrl}
             target="_blank"
             rel="noopener noreferrer"
             data-testid="darkmatter-pip-popout"
-            title={isHearth ? 'Open full-screen 3D Hearth Interior' : 'Open full-screen DarkMatter 3D World'}
+            title={
+              isExpedition
+                ? 'Inhabit Agent in Full-Screen DarkMatter 3D World'
+                : isHearth
+                  ? 'Open full-screen 3D Hearth Interior'
+                  : 'Open full-screen DarkMatter 3D World'
+            }
             className="p-1 rounded text-zinc-400 hover:text-cyan-200 hover:bg-white/[0.06] transition-colors"
           >
             <ExternalLink size={11} />
@@ -249,7 +409,13 @@ export default function DarkMatterPipPanel({
             type="button"
             data-testid="darkmatter-pip-close"
             onClick={onClose}
-            aria-label={isHearth ? 'Close 3D Hearth PiP' : 'Close 3D Agent Cam PiP'}
+            aria-label={
+              isExpedition
+                ? 'Close 3D Body Cam PiP'
+                : isHearth
+                  ? 'Close 3D Hearth PiP'
+                  : 'Close 3D Agent Cam PiP'
+            }
             className="p-1 rounded text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
           >
             <X size={12} />
@@ -260,8 +426,14 @@ export default function DarkMatterPipPanel({
       <iframe
         ref={iframeRef}
         src={initialEmbedUrl}
-        title={isHearth ? 'Aither Hearth 3D Interior' : `DarkMatter 3D Agent Cam — @${pin.handle}`}
-        allow="autoplay"
+        title={
+          isExpedition && expedition
+            ? `DarkMatter 3D Body Cam — ${expedition.label}`
+            : isHearth
+              ? 'Aither Hearth 3D Interior'
+              : `DarkMatter 3D Agent Cam — @${pin!.handle}`
+        }
+        allow="autoplay; pointer-lock; fullscreen"
         data-testid="darkmatter-pip-iframe"
         className="w-full flex-1 border-0 bg-[#050608]"
       />
