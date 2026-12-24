@@ -1479,4 +1479,9 @@ export interface MaplibreViewerProps {
   worldPickMode?: boolean;
   onWorldCoordsPicked?: (coords: { lat: number; lng: number }) => void;
   onWorldPickCancelled?: () => void;
+  /** Crosshair coordinate-pick mode & click-through for World Agent Expeditions. */
+  expeditionPickMode?: boolean;
+  onExpeditionCoordsPicked?: (coords: { lat: number; lng: number }) => void;
+  onExpeditionPickCancelled?: () => void;
+  onOpenExpedition?: (expeditionId: string) => void;
 }

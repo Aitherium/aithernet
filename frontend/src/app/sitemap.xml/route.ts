@@ -10,7 +10,10 @@ const SITEMAP_PATHS: ReadonlyArray<{
   priority: string;
 }> = [
   { path: '/', changefreq: 'always', priority: '1.0' },
+  { path: '/expeditions', changefreq: 'always', priority: '0.95' },
   { path: '/dossiers', changefreq: 'hourly', priority: '0.8' },
+  { path: '/api/expeditions/status', changefreq: 'always', priority: '0.9' },
+  { path: '/api/expeditions/geojson', changefreq: 'always', priority: '0.9' },
   { path: '/api/microsec/status', changefreq: 'always', priority: '0.9' },
   { path: '/api/microsec/geojson', changefreq: 'always', priority: '0.9' },
   { path: '/api/microsec/prospectors', changefreq: 'always', priority: '0.9' },

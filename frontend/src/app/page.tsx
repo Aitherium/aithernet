@@ -18,6 +18,10 @@ import AitherWorldsDrawer, {
 } from '@/components/AitherWorldsDrawer';
 import NetIndexDrawer, { NetIndexButton } from '@/components/NetIndexDrawer';
 import ImfDossiersDrawer, { ImfDossiersButton } from '@/components/ImfDossiersDrawer';
+import ExpeditionsDrawer, {
+  ExpeditionsButton,
+  type ExpeditionPickedCoords,
+} from '@/components/ExpeditionsDrawer';
 import {
   AITHER_EXPLORE_SESSION_EVENT,
   getCachedExploreSession,
@@ -168,6 +172,10 @@ function DashboardInner() {
   const [radialOpen, setRadialOpen] = useState(false);
   const [worldsOpen, setWorldsOpen] = useState(false);
   const [netIndexOpen, setNetIndexOpen] = useState(false);
+  const [expeditionsOpen, setExpeditionsOpen] = useState(false);
+  const [activeExpeditionId, setActiveExpeditionId] = useState('');
+  const [expeditionPickMode, setExpeditionPickMode] = useState(false);
+  const [pickedExpeditionCoords, setPickedExpeditionCoords] = useState<ExpeditionPickedCoords | null>(null);
   const [terrain3D, setTerrain3D] = useState(false);
   const [exploreSession, setExploreSession] = useState<AitherExploreSessionController>(
     getCachedExploreSession,
@@ -749,6 +757,24 @@ function DashboardInner() {
               setWorldMapPickReq(null);
               setWorldsOpen(true);
             }}
+            expeditionPickMode={expeditionPickMode}
+            onExpeditionCoordsPicked={(coords) => {
+              setPickedExpeditionCoords({
+                lat: coords.lat,
+                lng: coords.lng,
+                nonce: Date.now(),
+              });
+              setExpeditionPickMode(false);
+              setExpeditionsOpen(true);
+            }}
+            onExpeditionPickCancelled={() => {
+              setExpeditionPickMode(false);
+              setExpeditionsOpen(true);
+            }}
+            onOpenExpedition={(eid) => {
+              setActiveExpeditionId(eid);
+              setExpeditionsOpen(true);
+            }}
           />
         </ErrorBoundary>
 
@@ -784,6 +810,11 @@ function DashboardInner() {
                 </span>
               </div>
               <div className="sm:hidden flex items-center gap-1 ml-1">
+                <ExpeditionsButton
+                  compact
+                  open={expeditionsOpen}
+                  onClick={() => setExpeditionsOpen((v) => !v)}
+                />
                 <NetIndexButton
                   compact
                   open={netIndexOpen}
@@ -797,6 +828,10 @@ function DashboardInner() {
               </div>
               <div className="hidden sm:flex items-center gap-1.5">
                 <UniverseTravel />
+                <ExpeditionsButton
+                  open={expeditionsOpen}
+                  onClick={() => setExpeditionsOpen((v) => !v)}
+                />
                 <NetIndexButton
                   open={netIndexOpen}
                   onClick={() => setNetIndexOpen((v) => !v)}
@@ -1537,6 +1572,22 @@ function DashboardInner() {
           open={dossiersOpen}
           onOpenChange={setDossiersOpen}
           onFlyTo={(lat, lng, zoom) => setFlyToLocation({ lat, lng, zoom: zoom ?? 9, ts: Date.now() })}
+        />
+
+        {/* AITHERNET AUTONOMOUS WORLD AGENT EXPEDITIONS DRAWER */}
+        <ExpeditionsDrawer
+          open={expeditionsOpen}
+          onOpenChange={setExpeditionsOpen}
+          onFlyTo={(lat, lng, zoom) => setFlyToLocation({ lat, lng, zoom: zoom ?? 8, ts: Date.now() })}
+          onRequestMapPick={() => {
+            setAgentDropMode(false);
+            setWorldMapPickReq(null);
+            setExpeditionPickMode(true);
+            setExpeditionsOpen(false);
+          }}
+          pickedCoords={pickedExpeditionCoords}
+          onClearPickedCoords={() => setPickedExpeditionCoords(null)}
+          initialExpeditionId={activeExpeditionId}
         />
 
         {/* AITHERNET INDEX (index.aitherium.com) + a30.sh CATALOG DRAWER */}

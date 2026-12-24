@@ -86,6 +86,20 @@ function isSensitiveProxyPath(pathSegments: string[]): boolean {
   ) {
     return true;
   }
+  if (pathSegments[0] === 'expeditions') {
+    const sub = pathSegments[1] || '';
+    const sub2 = pathSegments[2] || '';
+    const isPublicExpeditionRead =
+      sub === 'presets' ||
+      sub === 'status' ||
+      sub === 'geojson' ||
+      sub2 === 'stream' ||
+      sub2 === 'report.md' ||
+      sub2 === 'report.html' ||
+      sub2 === 'package.zip' ||
+      sub2 === 'audio';
+    if (!isPublicExpeditionRead) return true;
+  }
   if (pathSegments[0] === 'awstack') {
     const sub = pathSegments[1] || '';
     const sub2 = pathSegments[2] || '';
@@ -109,7 +123,11 @@ function isSensitiveProxyPath(pathSegments: string[]): boolean {
 
 function isSseProxyPath(pathSegments: string[]): boolean {
   const joined = pathSegments.join('/');
-  return joined === 'aither-comms/flux/stream' || joined === 'mesh/events';
+  return (
+    joined === 'aither-comms/flux/stream' ||
+    joined === 'mesh/events' ||
+    (pathSegments[0] === 'expeditions' && pathSegments[2] === 'stream')
+  );
 }
 
 function normalizeHeaderHost(host: string | null): string {

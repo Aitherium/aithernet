@@ -210,6 +210,7 @@ import {
   MicrosecSwarmMapLayers,
   useMicrosecSwarm,
 } from '@/components/map/MicrosecSwarmLayer';
+import ExpeditionsMapLayer from '@/components/map/ExpeditionsMapLayer';
 import {
   AITHER_GEO_PIN_ENTITY_TYPE,
   DROPPABLE_TWINS,
@@ -486,6 +487,10 @@ const MaplibreViewer = ({
   worldPickMode,
   onWorldCoordsPicked,
   onWorldPickCancelled,
+  expeditionPickMode,
+  onExpeditionCoordsPicked,
+  onExpeditionPickCancelled,
+  onOpenExpedition,
 }: Omit<MaplibreViewerProps, 'data'>) => {
   const coreData = useDataKeys([
     'tracked_flights',
@@ -1498,18 +1503,19 @@ const MaplibreViewer = ({
     [exploreSession, handleCommandDispatched],
   );
 
-  // Cancel Drop Agent or World Map-Pick crosshair mode on Escape
+  // Cancel Drop Agent, World Map-Pick, or Expedition Map-Pick crosshair mode on Escape
   useEffect(() => {
-    if (!agentDropMode && !worldPickMode) return;
+    if (!agentDropMode && !worldPickMode && !expeditionPickMode) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         if (worldPickMode) onWorldPickCancelled?.();
+        if (expeditionPickMode) onExpeditionPickCancelled?.();
         if (agentDropMode) onAgentDropCancelled?.();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [agentDropMode, worldPickMode, onAgentDropCancelled, onWorldPickCancelled]);
+  }, [agentDropMode, worldPickMode, expeditionPickMode, onAgentDropCancelled, onWorldPickCancelled, onExpeditionPickCancelled]);
 
   // Camera-lock follow mode for moving exploring twins
   useEffect(() => {
@@ -2349,11 +2355,31 @@ const MaplibreViewer = ({
     <div
       className={`relative h-full w-full z-0 isolate ${selectedEntity && ['region_dossier', 'gdelt', 'liveuamap', 'news', 'telegram_osint', 'gt_risk'].includes(selectedEntity.type) ? 'map-focus-active' : ''}`}
       style={
-        pinPlacementMode || sarAoiDropMode || (agentDropMode && Boolean(effectiveDropHandle)) || worldPickMode
+        pinPlacementMode || sarAoiDropMode || (agentDropMode && Boolean(effectiveDropHandle)) || worldPickMode || expeditionPickMode
           ? { cursor: 'crosshair' }
           : undefined
       }
     >
+      {/* Coordinate-pick banner for World Agent Expeditions */}
+      {expeditionPickMode && (
+        <div
+          data-testid="expedition-map-pick-banner"
+          className="absolute top-16 left-1/2 -translate-x-1/2 z-[265] flex items-center gap-2 px-3 py-1.5 rounded border border-emerald-400/70 bg-[#07080B]/95 backdrop-blur-md shadow-[0_8px_28px_rgba(0,0,0,0.85)] font-mono"
+        >
+          <Crosshair className="w-3.5 h-3.5 text-emerald-300 animate-pulse" />
+          <span className="text-[10px] font-bold tracking-[0.14em] uppercase text-emerald-200">
+            CLICK ANYWHERE ON EARTH TO SEND AN EXPLORER AGENT
+          </span>
+          <button
+            type="button"
+            onClick={() => onExpeditionPickCancelled?.()}
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] uppercase text-zinc-400 hover:text-white border border-white/15 cursor-pointer"
+          >
+            <X className="w-3 h-3" />
+            ESC
+          </button>
+        </div>
+      )}
       {/* Coordinate-pick banner for owner-only My Worlds / Drop Private Twin */}
       {worldPickMode && (
         <div
@@ -2646,6 +2672,11 @@ const MaplibreViewer = ({
         onClick={(e) => {
           if (rightClickMenu) {
             setRightClickMenu(null);
+          }
+          // World Agent Expedition coordinate picker
+          if (expeditionPickMode) {
+            onExpeditionCoordsPicked?.({ lat: e.lngLat.lat, lng: e.lngLat.lng });
+            return;
           }
           // Owner-only My Worlds coordinate picker
           if (worldPickMode) {
@@ -4706,6 +4737,12 @@ const MaplibreViewer = ({
           state={microsecSwarm}
           visible={microsecSwarm.enabled}
           mapRef={mapRef}
+        />
+
+        {/* Autonomous Global World Agent Expeditions Visualizer */}
+        <ExpeditionsMapLayer
+          visible
+          onOpenExpedition={onOpenExpedition}
         />
 
         {/* Authenticated owner-only Private Workspaces, Family Spaces & Hearth twins (0 pins when anonymous) */}
