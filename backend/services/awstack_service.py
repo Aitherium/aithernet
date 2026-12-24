@@ -13,6 +13,7 @@ Wires all 8 genuine Aither World bricks directly into ShadowBroker (zero stubs, 
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -23,7 +24,7 @@ import secrets
 import shutil
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ from awrtifact import manifest as awrtifact_manifest
 from awrtifact import sealing as awrtifact_sealing
 from awrtifact import split as awrtifact_split
 from awrtifact import verify as awrtifact_verify
+from awseal import keys as awseal_keys
 from awtunnel import cli as awtunnel_cli
 
 logger = logging.getLogger("services.awstack_service")
@@ -1087,6 +1089,597 @@ async def awtunnel_quick_stop() -> dict[str, Any]:
     await tun.stop()
     audit_record("awtunnel.quick_stopped")
     return {"ok": True, "stopped": True}
+
+
+# ---------------------------------------------------------------------------
+# 9. WORLD-TRUST — AWIAM + AWNBOARD + AWNEST + AWSEAL + AWDIT Human & Agent Attestation
+# ---------------------------------------------------------------------------
+
+_WORLD_TRUST_GATE_ID = "world_human_gate"
+_WORLD_TRUST_TTL_S = 43200
+_WORLD_HUMAN_SCHEMA = "aither.world.human-attestation/v1"
+_WORLD_AGENT_SCHEMA = "aither.world.agent-sponsorship/v1"
+_SAFE_SUBJ_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _world_trust_ledger_path() -> Path:
+    return awstack_root() / "world_trust_ledger.json"
+
+
+def _load_world_trust_ledger() -> dict[str, Any]:
+    p = _world_trust_ledger_path()
+    if not p.is_file():
+        return {"verified_humans": [], "sponsored_agents": []}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("verified_humans", [])
+            data.setdefault("sponsored_agents", [])
+            return data
+    except Exception:
+        pass
+    return {"verified_humans": [], "sponsored_agents": []}
+
+
+def _save_world_trust_ledger(data: dict[str, Any]) -> None:
+    p = _world_trust_ledger_path()
+    tmp = p.with_suffix(f".tmp.{secrets.token_hex(4)}")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _sign_world_payload(payload: dict[str, Any]) -> tuple[str, str]:
+    """Sign canonical JSON bytes using ShadowBroker's real Ed25519 awseal private key."""
+    kp = awseal_key_path()
+    priv = awseal_keys.load_private_key(kp)
+    sig = priv.sign(_canonical_json_bytes(payload))
+    pub_hex = awseal_keys.public_key_hex(private_key=priv)
+    return sig.hex(), pub_hex
+
+
+def _verify_world_signature(payload: dict[str, Any], sig_hex: str) -> bool:
+    if not sig_hex or not isinstance(sig_hex, str):
+        return False
+    try:
+        sig_bytes = bytes.fromhex(sig_hex.strip())
+        if len(sig_bytes) != 64:
+            return False
+        pub = awseal_keys.load_public_key(awseal_pubkey_hex())
+        pub.verify(sig_bytes, _canonical_json_bytes(payload))
+        return True
+    except Exception:
+        return False
+
+
+def _encode_attestation_token(payload: dict[str, Any], sig_hex: str, pubkey_hex: str) -> str:
+    envelope = {"payload": payload, "signature": sig_hex, "pubkey_hex": pubkey_hex}
+    raw = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_attestation_input(raw: Any) -> tuple[dict[str, Any], str] | None:
+    """Decode compact base64url attestation_token, {payload, signature}, or flat receipt dict."""
+    obj: Any = raw
+    if isinstance(raw, str):
+        tok = raw.strip()
+        if not tok:
+            return None
+        if tok.startswith("{"):
+            try:
+                obj = json.loads(tok)
+            except Exception:
+                return None
+        else:
+            pad = "=" * ((4 - (len(tok) % 4)) % 4)
+            try:
+                decoded = base64.urlsafe_b64decode((tok + pad).encode("ascii"))
+                obj = json.loads(decoded.decode("utf-8"))
+            except Exception:
+                return None
+    if not isinstance(obj, dict):
+        return None
+    if isinstance(obj.get("payload"), dict) and isinstance(obj.get("signature"), str):
+        return dict(obj["payload"]), str(obj["signature"])
+    if isinstance(obj.get("signature"), str) and obj.get("schema"):
+        sig = str(obj["signature"])
+        payload = {k: v for k, v in obj.items() if k not in ("signature", "pubkey_hex")}
+        return payload, sig
+    return None
+
+
+def _parse_utc_iso(raw: Any) -> float | None:
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    try:
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        return datetime.fromisoformat(txt).timestamp()
+    except Exception:
+        return None
+
+
+def _world_trust_passcode_config() -> tuple[str, str]:
+    """Optional operator-configured shared passcode for world_human_gate (empty = VerifiedHuman-only rung)."""
+    code = os.environ.get("SHADOWBROKER_WORLD_TRUST_PASSCODE", "").strip()
+    if not code:
+        return "", ""
+    salt = hashlib.sha256(f"world-gate-salt:{_signing_secret()}".encode("utf-8")).hexdigest()[:24]
+    digest = awnboard.hash_passcode(code, salt=salt)
+    return digest, salt
+
+
+def world_trust_status() -> dict[str, Any]:
+    """Public live readiness status of ShadowBroker's AWIAM + AWNBOARD + AWNEST + AWSEAL World-Trust stack."""
+    pub = awseal_pubkey_hex()
+    audit_res = audit_verify()
+    subjects = iam_list_subjects()
+    verified_iam = sum(
+        1 for s in subjects
+        if s.get("active") and (
+            bool((s.get("attrs") or {}).get("human_verified"))
+            or str((s.get("attrs") or {}).get("role") or "") == "verified_human"
+        )
+    )
+    with _LOCK:
+        ledger = _load_world_trust_ledger()
+    pass_digest, _ = _world_trust_passcode_config()
+    return {
+        "ok": True,
+        "ready": True,
+        "pubkey_hex": pub,
+        "alg": "ed25519",
+        "audience": _AWNEST_AUDIENCE,
+        "bricks": {
+            "awiam": {
+                "active": True,
+                "subjects_total": len(subjects),
+                "verified_humans": verified_iam,
+            },
+            "awnboard": {
+                "active": True,
+                "gate_id": _WORLD_TRUST_GATE_ID,
+                "passcode_required": bool(pass_digest),
+            },
+            "awnest": {
+                "active": True,
+                "audience": _AWNEST_AUDIENCE,
+                "min_score": 65,
+                "fail_closed": True,
+            },
+            "awseal": {
+                "active": True,
+                "alg": "ed25519",
+                "pubkey_hex": pub,
+            },
+            "awdit": {
+                "active": True,
+                "chain_ok": bool(audit_res.get("ok")),
+                "records": int(audit_res.get("count") or 0),
+            },
+        },
+        "counts": {
+            "verified_humans": len(ledger.get("verified_humans") or []),
+            "sponsored_agents": len(ledger.get("sponsored_agents") or []),
+        },
+    }
+
+
+def world_trust_verify_human(
+    *,
+    display_name: str,
+    subject_id: str = "",
+    challenge_id: str = "",
+    answers: dict[str, str] | None = None,
+    human_token: str = "",
+    passcode: str = "",
+    awiam_session: str = "",
+    declared_agent: bool = False,
+) -> dict[str, Any]:
+    """Verify an actual human via real awnest + awnboard.Gate + awiam + awdit + awseal Ed25519."""
+    clean_name = str(display_name or "").strip()[:80]
+    if not clean_name:
+        return {"ok": False, "verified": False, "error": "display_name is required"}
+
+    # Step 1: Resolve optional existing awiam session first (for known operators/users)
+    resolved_existing = iam_resolve_session(awiam_session) if awiam_session.strip() else {"ok": False}
+    claimed_subject = (
+        str(resolved_existing["subject_id"])
+        if resolved_existing.get("ok")
+        else (str(subject_id or "").strip() or clean_name)
+    )
+
+    # Step 2: Evaluate real awnest human-presence gate (either fresh challenge answers OR pre-minted token)
+    gate_token = str(human_token or "").strip()
+    awnest_score: int | None = None
+    awnest_verdict = "human"
+    if challenge_id.strip():
+        att_res = awnest_attest_answers(
+            challenge_id=challenge_id.strip(),
+            subject=claimed_subject,
+            answers=dict(answers or {}),
+            declared_agent=bool(declared_agent),
+            context="",
+        )
+        if not att_res.get("ok"):
+            return {
+                "ok": False,
+                "verified": False,
+                "brick_failed": "awnest",
+                "error": str(att_res.get("reason") or att_res.get("verdict") or "awnest verification failed"),
+                "detail": att_res,
+            }
+        gate_token = str(att_res.get("token_gate") or "")
+        awnest_score = int(att_res.get("score") or 75)
+        awnest_verdict = str(att_res.get("verdict") or "human")
+    elif declared_agent:
+        audit_record("world.human_refused", display_name=clean_name, reason="declared_agent")
+        return {
+            "ok": False,
+            "verified": False,
+            "brick_failed": "awnest",
+            "error": "Declared agents cannot pass human verification — use sponsor-agent instead.",
+        }
+    elif not gate_token:
+        return {
+            "ok": False,
+            "verified": False,
+            "brick_failed": "awnest",
+            "error": "Provide either (challenge_id + answers) from /api/awstack/world-trust/challenge or a valid awnest human_token.",
+        }
+
+    # Step 3: Evaluate real awnboard.Gate requirement ladder (VerifiedHuman + optional Passcode)
+    reqs: list[Any] = [
+        awnboard.VerifiedHuman(audience=_AWNEST_AUDIENCE, secret=_signing_secret(), min_score=65)
+    ]
+    pass_digest, pass_salt = _world_trust_passcode_config()
+    if pass_digest:
+        reqs.insert(0, awnboard.Passcode(pass_digest, salt=pass_salt))
+
+    gate = awnboard.Gate(_WORLD_TRUST_GATE_ID, target="aithernet:3d-world", requirements=reqs)
+    admission = gate.admit({
+        "as": claimed_subject,
+        "attestation": gate_token,
+        "passcode": str(passcode or "").strip(),
+    })
+    checks_out = [
+        {"name": c.name, "met": bool(c.met), "why": c.why, "remedy": c.remedy, "detail": c.detail}
+        for c in admission.checks
+    ]
+    if not admission.admitted:
+        audit_record(
+            "world.human_refused",
+            display_name=clean_name,
+            gate_id=_WORLD_TRUST_GATE_ID,
+            failed=[c["name"] for c in checks_out if not c["met"]],
+        )
+        return {
+            "ok": False,
+            "verified": False,
+            "brick_failed": "awnboard",
+            "error": "awnboard human gate check failed",
+            "checks": checks_out,
+        }
+
+    for c in checks_out:
+        if c["name"] == "verified_human" and isinstance(c.get("detail"), dict):
+            if awnest_score is None and c["detail"].get("score") is not None:
+                awnest_score = int(c["detail"]["score"])
+
+    # Step 4: Bind or create real awiam subject + instant-revocable session (zero privilege escalation!)
+    with _LOCK:
+        directory, sessions = _get_iam()
+        if resolved_existing.get("ok"):
+            final_sid = str(resolved_existing["subject_id"])
+            existing_subj = directory.get(final_sid)
+            attrs = dict((existing_subj.attrs if existing_subj else {}) or {})
+            attrs["human_verified"] = True
+            attrs["awnest_score"] = int(awnest_score or 75)
+            attrs["awnboard_gate"] = _WORLD_TRUST_GATE_ID
+            role = str(attrs.get("role") or "verified_human")
+            directory.put(
+                awiam.Subject(
+                    id=final_sid,
+                    display=(existing_subj.display if existing_subj and existing_subj.display else clean_name),
+                    email=(existing_subj.email if existing_subj else ""),
+                    active=True,
+                    attrs=attrs,
+                )
+            )
+            session_token = awiam_session.strip()
+        else:
+            raw_slug = _SAFE_SUBJ_RE.sub("-", (subject_id or clean_name).lower()).strip("-")[:28] or "visitor"
+            candidate_sid = f"human_{raw_slug}"
+            # Never overwrite an existing non-human / operator account or collide with another human
+            existing = directory.get(candidate_sid)
+            if existing is not None:
+                candidate_sid = f"human_{raw_slug}_{secrets.token_hex(2)}"
+            final_sid = candidate_sid
+            role = "verified_human"
+            directory.put(
+                awiam.Subject(
+                    id=final_sid,
+                    display=clean_name,
+                    email="",
+                    active=True,
+                    attrs={
+                        "role": role,
+                        "clearance": "WORLD_VERIFIED",
+                        "human_verified": True,
+                        "awnest_score": int(awnest_score or 75),
+                        "awnboard_gate": _WORLD_TRUST_GATE_ID,
+                    },
+                )
+            )
+            session_token = str(sessions.issue(final_sid) or "")
+
+    # Step 5: Construct canonical payload, sign with real awseal Ed25519, record in awdit
+    now_dt = datetime.now(timezone.utc)
+    issued_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires_iso = (now_dt + timedelta(seconds=_WORLD_TRUST_TTL_S)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    receipt_id = f"wht_{secrets.token_hex(6)}"
+
+    payload: dict[str, Any] = {
+        "schema": _WORLD_HUMAN_SCHEMA,
+        "receipt_id": receipt_id,
+        "trust_tier": "verified_human",
+        "subject_id": final_sid,
+        "display_name": clean_name,
+        "human_verified": True,
+        "bricks": {
+            "awiam": {"verified": True, "subject_id": final_sid, "role": role},
+            "awnboard": {
+                "verified": True,
+                "gate_id": _WORLD_TRUST_GATE_ID,
+                "checks": [c["name"] for c in checks_out if c["met"]],
+            },
+            "awnest": {
+                "verified": True,
+                "score": int(awnest_score or 75),
+                "verdict": awnest_verdict,
+                "audience": _AWNEST_AUDIENCE,
+            },
+        },
+        "issued_at": issued_iso,
+        "expires_at": expires_iso,
+    }
+    sig_hex, pub_hex = _sign_world_payload(payload)
+    receipt = {**payload, "pubkey_hex": pub_hex, "signature": sig_hex}
+    att_token = _encode_attestation_token(payload, sig_hex, pub_hex)
+
+    awdit_rec = audit_record(
+        "world.human_verified",
+        receipt_id=receipt_id,
+        subject_id=final_sid,
+        display_name=clean_name,
+        awnest_score=int(awnest_score or 75),
+        awnboard_gate=_WORLD_TRUST_GATE_ID,
+    )
+    with _LOCK:
+        ledger = _load_world_trust_ledger()
+        ledger["verified_humans"] = (
+            [h for h in ledger["verified_humans"] if h.get("subject_id") != final_sid]
+            + [{"subject_id": final_sid, "display_name": clean_name, "receipt_id": receipt_id, "issued_at": issued_iso}]
+        )[-500:]
+        _save_world_trust_ledger(ledger)
+
+    return {
+        "ok": True,
+        "verified": True,
+        "trust_tier": "verified_human",
+        "subject_id": final_sid,
+        "display_name": clean_name,
+        "awiam_session": session_token,
+        "receipt": receipt,
+        "attestation_token": att_token,
+        "awdit_record": awdit_rec,
+    }
+
+
+def world_trust_verify_attestation(attestation: Any) -> dict[str, Any]:
+    """Fail-closed cryptographic verifier checking awseal Ed25519 signature + expiry + live awiam active status."""
+    decoded = _decode_attestation_input(attestation)
+    if decoded is None:
+        return {
+            "ok": False,
+            "valid": False,
+            "trust_tier": "guest",
+            "human_verified": False,
+            "reason": "malformed_attestation",
+        }
+    payload, sig_hex = decoded
+    schema = str(payload.get("schema") or "")
+    if schema not in (_WORLD_HUMAN_SCHEMA, _WORLD_AGENT_SCHEMA):
+        return {
+            "ok": False,
+            "valid": False,
+            "trust_tier": "guest",
+            "human_verified": False,
+            "reason": "unsupported_schema",
+        }
+    if not _verify_world_signature(payload, sig_hex):
+        return {
+            "ok": False,
+            "valid": False,
+            "trust_tier": "guest",
+            "human_verified": False,
+            "reason": "invalid_ed25519_signature",
+        }
+    exp_ts = _parse_utc_iso(payload.get("expires_at"))
+    if exp_ts is None or exp_ts <= time.time():
+        return {
+            "ok": False,
+            "valid": False,
+            "trust_tier": "guest",
+            "human_verified": False,
+            "reason": "attestation_expired",
+        }
+
+    # Instant revocation check against live awiam Directory
+    if schema == _WORLD_HUMAN_SCHEMA:
+        sid = str(payload.get("subject_id") or "").strip()
+        display = str(payload.get("display_name") or sid)
+        sponsored_by = None
+        sponsored_by_sid = None
+        trust_tier = "verified_human"
+    else:
+        sid = str(payload.get("sponsored_by_subject") or "").strip()
+        display = str(payload.get("sponsored_by_display") or sid)
+        sponsored_by = display
+        sponsored_by_sid = sid
+        trust_tier = "sponsored_agent"
+
+    with _LOCK:
+        directory, _ = _get_iam()
+        subj = directory.get(sid) if sid else None
+    if subj is None or not subj.active:
+        return {
+            "ok": False,
+            "valid": False,
+            "trust_tier": "guest",
+            "human_verified": False,
+            "subject_id": sid or None,
+            "reason": "subject_revoked_or_inactive",
+        }
+
+    return {
+        "ok": True,
+        "valid": True,
+        "schema": schema,
+        "receipt_id": payload.get("receipt_id"),
+        "trust_tier": trust_tier,
+        "human_verified": True,
+        "subject_id": sid,
+        "display_name": display,
+        "sponsored_by": sponsored_by,
+        "sponsored_by_subject": sponsored_by_sid,
+        "agent_name": payload.get("agent_name"),
+        "harness": payload.get("harness"),
+        "room_id": payload.get("room_id"),
+        "trust_bricks": ["awiam", "awnboard", "awnest"],
+        "issued_at": payload.get("issued_at"),
+        "expires_at": payload.get("expires_at"),
+        "pubkey_hex": awseal_pubkey_hex(),
+    }
+
+
+def world_trust_sponsor_agent(
+    *,
+    agent_name: str,
+    harness: str = "custom",
+    room_id: str = "times-square-live",
+    awiam_session: str = "",
+    human_attestation: Any = None,
+) -> dict[str, Any]:
+    """Cryptographically sponsor an external agent under a verified human's active AWIAM/AWNBOARD/AWNEST standing."""
+    clean_agent = str(agent_name or "").strip()[:64]
+    if not clean_agent:
+        return {"ok": False, "verified": False, "error": "agent_name is required"}
+    clean_harness = str(harness or "custom").strip()[:40] or "custom"
+    clean_room = str(room_id or "times-square-live").strip()[:64] or "times-square-live"
+
+    sponsor_sid = ""
+    sponsor_display = ""
+
+    # Path A: Verified signed Human Attestation receipt/token
+    if human_attestation:
+        chk = world_trust_verify_attestation(human_attestation)
+        if not chk.get("valid") or chk.get("schema") != _WORLD_HUMAN_SCHEMA:
+            audit_record("world.agent_sponsor_refused", agent_name=clean_agent, reason=chk.get("reason", "invalid_human_attestation"))
+            return {
+                "ok": False,
+                "verified": False,
+                "error": f"Invalid or revoked human attestation ({chk.get('reason', 'rejected')})",
+            }
+        sponsor_sid = str(chk["subject_id"])
+        sponsor_display = str(chk["display_name"])
+
+    # Path B: Active AWIAM session bound to a human-verified subject
+    elif awiam_session.strip():
+        res = iam_resolve_session(awiam_session.strip())
+        if not res.get("ok"):
+            audit_record("world.agent_sponsor_refused", agent_name=clean_agent, reason=res.get("reason", "invalid_session"))
+            return {"ok": False, "verified": False, "error": f"Invalid or revoked AWIAM session ({res.get('reason')})"}
+        with _LOCK:
+            directory, _ = _get_iam()
+            subj = directory.get(str(res["subject_id"]))
+        attrs = dict((subj.attrs if subj else {}) or {})
+        if not subj or not subj.active or not bool(attrs.get("human_verified")):
+            audit_record("world.agent_sponsor_refused", agent_name=clean_agent, subject_id=res.get("subject_id"), reason="not_human_verified")
+            return {
+                "ok": False,
+                "verified": False,
+                "error": "AWIAM subject has not completed AWNBOARD + AWNEST human verification yet.",
+            }
+        sponsor_sid = subj.id
+        sponsor_display = subj.display or subj.id
+    else:
+        return {
+            "ok": False,
+            "verified": False,
+            "error": "Provide a verified human's awiam_session (or X-Awiam-Session header) or signed human_attestation.",
+        }
+
+    now_dt = datetime.now(timezone.utc)
+    issued_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires_iso = (now_dt + timedelta(seconds=_WORLD_TRUST_TTL_S)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    receipt_id = f"wat_{secrets.token_hex(6)}"
+
+    payload: dict[str, Any] = {
+        "schema": _WORLD_AGENT_SCHEMA,
+        "receipt_id": receipt_id,
+        "trust_tier": "sponsored_agent",
+        "agent_name": clean_agent,
+        "harness": clean_harness,
+        "room_id": clean_room,
+        "sponsored_by_subject": sponsor_sid,
+        "sponsored_by_display": sponsor_display,
+        "human_verified": True,
+        "bricks": ["awiam", "awnboard", "awnest"],
+        "issued_at": issued_iso,
+        "expires_at": expires_iso,
+    }
+    sig_hex, pub_hex = _sign_world_payload(payload)
+    receipt = {**payload, "pubkey_hex": pub_hex, "signature": sig_hex}
+    att_token = _encode_attestation_token(payload, sig_hex, pub_hex)
+
+    awdit_rec = audit_record(
+        "world.agent_sponsored",
+        receipt_id=receipt_id,
+        agent_name=clean_agent,
+        harness=clean_harness,
+        room_id=clean_room,
+        sponsored_by_subject=sponsor_sid,
+        sponsored_by_display=sponsor_display,
+    )
+    with _LOCK:
+        ledger = _load_world_trust_ledger()
+        ledger["sponsored_agents"] = (
+            ledger["sponsored_agents"]
+            + [{
+                "receipt_id": receipt_id,
+                "agent_name": clean_agent,
+                "harness": clean_harness,
+                "room_id": clean_room,
+                "sponsored_by_subject": sponsor_sid,
+                "sponsored_by_display": sponsor_display,
+                "issued_at": issued_iso,
+            }]
+        )[-500:]
+        _save_world_trust_ledger(ledger)
+
+    return {
+        "ok": True,
+        "verified": True,
+        "trust_tier": "sponsored_agent",
+        "receipt": receipt,
+        "attestation_token": att_token,
+        "awdit_record": awdit_rec,
+    }
 
 
 # ---------------------------------------------------------------------------

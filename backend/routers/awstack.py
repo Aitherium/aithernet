@@ -135,6 +135,29 @@ class AwtunnelQuickStartRequest(BaseModel):
     protocol: str = Field(default="http", max_length=8)
 
 
+class WorldTrustVerifyHumanRequest(BaseModel):
+    display_name: str = Field(..., min_length=1, max_length=80)
+    subject_id: str = Field(default="", max_length=80)
+    challenge_id: str = Field(default="", max_length=80)
+    answers: dict[str, str] = Field(default_factory=dict)
+    human_token: str = Field(default="", max_length=2048)
+    passcode: str = Field(default="", max_length=128)
+    awiam_session: str = Field(default="", max_length=256)
+    declared_agent: bool = Field(default=False)
+
+
+class WorldTrustSponsorAgentRequest(BaseModel):
+    agent_name: str = Field(..., min_length=1, max_length=64)
+    harness: str = Field(default="custom", max_length=40)
+    room_id: str = Field(default="times-square-live", max_length=64)
+    awiam_session: str = Field(default="", max_length=256)
+    human_attestation: Any = Field(default=None)
+
+
+class WorldTrustVerifyAttestationRequest(BaseModel):
+    attestation: Any = Field(...)
+
+
 # ---------------------------------------------------------------------------
 # Public / Safe Read Endpoints
 # ---------------------------------------------------------------------------
@@ -634,3 +657,83 @@ async def awtunnel_quick_up(request: Request, body: AwtunnelQuickStartRequest = 
 @limiter.limit("10/minute")
 async def awtunnel_quick_down(request: Request) -> dict[str, Any]:
     return await aw.awtunnel_quick_stop()
+
+
+# ---------------------------------------------------------------------------
+# WORLD-TRUST Endpoints (AWIAM + AWNBOARD + AWNEST + AWSEAL + AWDIT)
+# ---------------------------------------------------------------------------
+
+@router.get("/world-trust/status", dependencies=[Depends(require_public_read_or_local_operator)])
+@limiter.limit("60/minute")
+async def world_trust_status_endpoint(request: Request) -> dict[str, Any]:
+    return await asyncio.to_thread(aw.world_trust_status)
+
+
+@router.get("/world-trust/challenge")
+@limiter.limit("30/minute")
+async def world_trust_challenge_endpoint(
+    request: Request,
+    subject: str = Query(default="visitor", max_length=120),
+) -> dict[str, Any]:
+    res = await asyncio.to_thread(aw.awnest_create_challenge, subject)
+    return {"ok": True, **res}
+
+
+@router.post("/world-trust/verify-human")
+@limiter.limit("20/minute")
+async def world_trust_verify_human_endpoint(
+    request: Request,
+    body: WorldTrustVerifyHumanRequest,
+) -> dict[str, Any]:
+    sess = (body.awiam_session or request.headers.get("x-awiam-session") or "").strip()
+    if not sess:
+        auth = (request.headers.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer awiam:"):
+            sess = auth[13:].strip()
+    res = await asyncio.to_thread(
+        aw.world_trust_verify_human,
+        display_name=body.display_name,
+        subject_id=body.subject_id,
+        challenge_id=body.challenge_id,
+        answers=body.answers,
+        human_token=body.human_token,
+        passcode=body.passcode,
+        awiam_session=sess,
+        declared_agent=body.declared_agent,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=403, detail=res)
+    return res
+
+
+@router.post("/world-trust/sponsor-agent")
+@limiter.limit("20/minute")
+async def world_trust_sponsor_agent_endpoint(
+    request: Request,
+    body: WorldTrustSponsorAgentRequest,
+) -> dict[str, Any]:
+    sess = (body.awiam_session or request.headers.get("x-awiam-session") or "").strip()
+    if not sess:
+        auth = (request.headers.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer awiam:"):
+            sess = auth[13:].strip()
+    res = await asyncio.to_thread(
+        aw.world_trust_sponsor_agent,
+        agent_name=body.agent_name,
+        harness=body.harness,
+        room_id=body.room_id,
+        awiam_session=sess,
+        human_attestation=body.human_attestation,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=403, detail=res)
+    return res
+
+
+@router.post("/world-trust/verify-attestation")
+@limiter.limit("120/minute")
+async def world_trust_verify_attestation_endpoint(
+    request: Request,
+    body: WorldTrustVerifyAttestationRequest,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(aw.world_trust_verify_attestation, body.attestation)

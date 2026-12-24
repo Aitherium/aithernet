@@ -250,3 +250,116 @@ def test_awtunnel_validation_route_check_and_fleet_port_guard(tmp_path: Path, mo
         asyncio.run(aw.awtunnel_quick_start(port=8150))
     with pytest.raises(ValueError, match="protected fleet port"):
         asyncio.run(aw.awtunnel_quick_start(port=8182))
+
+
+def test_world_trust_human_verification_agent_sponsorship_and_revocation() -> None:
+    # 1. Status readiness + canonical Ed25519 pubkey
+    st = aw.world_trust_status()
+    assert st["ok"] is True
+    assert st["ready"] is True
+    assert len(st["pubkey_hex"]) == 64
+    assert st["bricks"]["awiam"]["active"] is True
+    assert st["bricks"]["awnboard"]["active"] is True
+    assert st["bricks"]["awnest"]["active"] is True
+    assert st["bricks"]["awseal"]["active"] is True
+
+    # 2. Declared agent MUST fail-closed on verify-human
+    ch_bot = aw.awnest_create_challenge("bot_user")
+    bot_v = aw.world_trust_verify_human(
+        display_name="BotUser",
+        challenge_id=ch_bot["challenge_id"],
+        answers={c["id"]: "this is a bot attempting human verification" for c in ch_bot["challenges"]},
+        declared_agent=True,
+    )
+    assert bot_v["ok"] is False
+    assert bot_v["verified"] is False
+
+    # 3. Real human passes awnest + awnboard + awiam -> signed Ed25519 receipt + awdit record
+    ch = aw.awnest_create_challenge("Alice")
+    hum = aw.world_trust_verify_human(
+        display_name="Alice",
+        challenge_id=ch["challenge_id"],
+        answers={
+            c["id"]: f"I distinctly recall experiencing something memorable about {c['category']} on Christmas Eve in Manhattan."
+            for c in ch["challenges"]
+        },
+    )
+    assert hum["ok"] is True
+    assert hum["verified"] is True
+    assert hum["trust_tier"] == "verified_human"
+    assert hum["awiam_session"]
+    assert hum["receipt"]["schema"] == "aither.world.human-attestation/v1"
+    assert hum["receipt"]["human_verified"] is True
+    assert hum["receipt"]["bricks"]["awiam"]["verified"] is True
+    assert hum["receipt"]["bricks"]["awnboard"]["verified"] is True
+    assert hum["receipt"]["bricks"]["awnest"]["verified"] is True
+    assert hum["awdit_record"]["event"] == "world.human_verified"
+    assert aw.audit_verify()["ok"] is True
+
+    # 4. Verify human attestation via BOTH compact token and receipt dict + tamper rejection
+    v_tok = aw.world_trust_verify_attestation(hum["attestation_token"])
+    assert v_tok["valid"] is True
+    assert v_tok["trust_tier"] == "verified_human"
+    assert v_tok["human_verified"] is True
+    assert v_tok["display_name"] == "Alice"
+    assert v_tok["trust_bricks"] == ["awiam", "awnboard", "awnest"]
+
+    v_dict = aw.world_trust_verify_attestation(hum["receipt"])
+    assert v_dict["valid"] is True
+
+    tampered = dict(hum["receipt"])
+    tampered["display_name"] = "Mallory"
+    assert aw.world_trust_verify_attestation(tampered)["valid"] is False
+
+    # 5. Sponsor an external agent via verified human's awiam_session AND via human_attestation
+    sp1 = aw.world_trust_sponsor_agent(
+        agent_name="ClaudeScout",
+        harness="claude-code",
+        room_id="times-square-live",
+        awiam_session=hum["awiam_session"],
+    )
+    assert sp1["ok"] is True
+    assert sp1["trust_tier"] == "sponsored_agent"
+    assert sp1["receipt"]["schema"] == "aither.world.agent-sponsorship/v1"
+    assert sp1["receipt"]["sponsored_by_subject"] == hum["subject_id"]
+    assert sp1["receipt"]["sponsored_by_display"] == "Alice"
+    assert sp1["receipt"]["bricks"] == ["awiam", "awnboard", "awnest"]
+    assert sp1["awdit_record"]["event"] == "world.agent_sponsored"
+
+    v_sp1 = aw.world_trust_verify_attestation(sp1["attestation_token"])
+    assert v_sp1["valid"] is True
+    assert v_sp1["trust_tier"] == "sponsored_agent"
+    assert v_sp1["sponsored_by"] == "Alice"
+    assert v_sp1["agent_name"] == "ClaudeScout"
+
+    sp2 = aw.world_trust_sponsor_agent(
+        agent_name="OpenClawWanderer",
+        harness="openclaw",
+        room_id="times-square-live",
+        human_attestation=hum["attestation_token"],
+    )
+    assert sp2["ok"] is True
+    assert aw.world_trust_verify_attestation(sp2["attestation_token"])["valid"] is True
+
+    # 6. Status counters reflect verified human + 2 sponsored agents
+    st2 = aw.world_trust_status()
+    assert st2["counts"]["verified_humans"] == 1
+    assert st2["counts"]["sponsored_agents"] == 2
+
+    # 7. Instant revocation in awiam immediately invalidates BOTH human & sponsored agent attestations!
+    aw.iam_deactivate_subject(hum["subject_id"])
+    rev_hum = aw.world_trust_verify_attestation(hum["attestation_token"])
+    assert rev_hum["valid"] is False
+    assert rev_hum["reason"] == "subject_revoked_or_inactive"
+
+    rev_ag = aw.world_trust_verify_attestation(sp1["attestation_token"])
+    assert rev_ag["valid"] is False
+    assert rev_ag["reason"] == "subject_revoked_or_inactive"
+
+    # Revoked human cannot sponsor new agents either
+    sp_blocked = aw.world_trust_sponsor_agent(
+        agent_name="BlockedBot",
+        harness="custom",
+        human_attestation=hum["attestation_token"],
+    )
+    assert sp_blocked["ok"] is False
