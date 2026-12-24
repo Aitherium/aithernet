@@ -2322,42 +2322,92 @@ def _deterministic_report_fallback(doc: dict[str, Any], engine_label: str = "det
     }
 
 
+def _compact_stops_for_llm(stops: list[dict[str, Any]], *, max_total_chars: int = 11500) -> list[dict[str, Any]]:
+    """Build evenly-budgeted, valid-JSON stop summaries so ALL stops fit without ever truncating mid-JSON."""
+    if not stops:
+        return []
+    n = len(stops)
+    tiers = [
+        # (landmarks, wiki, wiki_chars, web, web_chars, vision, vision_chars, flights, cctv)
+        (6 if n <= 2 else 4, 3 if n <= 2 else 2, 260 if n <= 2 else 180, 4 if n <= 2 else 2, 200 if n <= 2 else 140, 3, 240, 3, 3),
+        (3, 1, 160, 2, 120, 2, 180, 2, 2),
+        (2, 1, 100, 1, 90, 1, 140, 1, 1),
+        (1, 0, 0, 0, 0, 1, 100, 0, 0),
+    ]
+    built: list[dict[str, Any]] = []
+    for lm_n, wk_n, wk_c, wb_n, wb_c, vn_n, vn_c, fl_n, cc_n in tiers:
+        built = []
+        for idx, s in enumerate(stops):
+            w = s.get("weather") or {}
+            sensors = s.get("sensors") or {}
+            entry: dict[str, Any] = {
+                "stop_index": idx,
+                "place": s.get("display_name") or s.get("query"),
+                "lat": s.get("lat"),
+                "lng": s.get("lng"),
+                "country": s.get("country"),
+                "elevation_m": s.get("elevation_m"),
+                "transit_km": s.get("transit_km"),
+                "pass_count": s.get("pass_count", 1),
+                "weather": {
+                    "condition": w.get("condition"),
+                    "temp_c": w.get("temp_c"),
+                    "wind_kmh": w.get("wind_kmh"),
+                    "wind_gusts_kmh": w.get("wind_gusts_kmh"),
+                    "cloud_cover_pct": w.get("cloud_cover_pct"),
+                    "visibility_km": w.get("visibility_km"),
+                    "weather_hold_triggered": w.get("weather_hold_triggered"),
+                    "weather_hold_reason": w.get("weather_hold_reason"),
+                    "next_clear_window": w.get("next_clear_window"),
+                },
+                "sensor_counts": sensors.get("counts"),
+                "power_mw": sensors.get("total_capacity_mw"),
+                "photo_count": len(s.get("photos") or []),
+            }
+            if lm_n > 0:
+                entry["landmarks"] = [
+                    {"name": lm.get("name"), "category": lm.get("category"), "dist_km": lm.get("dist_km")}
+                    for lm in (s.get("landmarks") or [])[:lm_n]
+                ]
+            if vn_n > 0:
+                v_list = [vn for vn in (s.get("vision_notes") or []) if vn.get("verified")] or (s.get("vision_notes") or [])
+                entry["vision_notes"] = [
+                    {
+                        "source_type": vn.get("source_type"),
+                        "title": str(vn.get("title") or "")[:64],
+                        "observation": str(vn.get("observation") or "")[:vn_c],
+                    }
+                    for vn in v_list[:vn_n]
+                ]
+            if wk_n > 0:
+                entry["wikipedia"] = [
+                    {"title": a.get("title"), "extract": str(a.get("extract") or "")[:wk_c]}
+                    for a in (s.get("wikipedia") or [])[:wk_n]
+                ]
+            if wb_n > 0:
+                entry["web_intel"] = [
+                    {"title": str(wi.get("title") or "")[:80], "snippet": str(wi.get("snippet") or "")[:wb_c]}
+                    for wi in (s.get("web_intel") or [])[:wb_n]
+                ]
+            if fl_n > 0:
+                entry["nearest_flights"] = (sensors.get("nearest_flights") or [])[:fl_n]
+            if cc_n > 0:
+                entry["nearest_cctv"] = [
+                    {"name": c.get("name"), "dist_km": c.get("dist_km")}
+                    for c in (sensors.get("nearest_cctv") or [])[:cc_n]
+                ]
+            built.append(entry)
+        if len(json.dumps(built, ensure_ascii=False, separators=(",", ":"))) <= max_total_chars:
+            return built
+    return built
+
+
 def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
     """Synthesize vivid, grounded Field Report via sovereign local aitherzeal-35b ($0)."""
     micro_url = os.environ.get("AITHER_MICROSCHEDULER_URL", "https://aitheros-microscheduler:8150").strip().rstrip("/")
     model = _pick_local_model(micro_url)
 
-    compact_stops = []
-    for s in doc.get("stops") or []:
-        compact_stops.append({
-            "place": s.get("display_name") or s.get("query"),
-            "lat": s.get("lat"),
-            "lng": s.get("lng"),
-            "country": s.get("country"),
-            "elevation_m": s.get("elevation_m"),
-            "transit_km": s.get("transit_km"),
-            "pass_count": s.get("pass_count", 1),
-            "weather": s.get("weather"),
-            "sensor_counts": (s.get("sensors") or {}).get("counts"),
-            "power_mw": (s.get("sensors") or {}).get("total_capacity_mw"),
-            "nearest_flights": ((s.get("sensors") or {}).get("nearest_flights") or [])[:4],
-            "nearest_cctv": ((s.get("sensors") or {}).get("nearest_cctv") or [])[:4],
-            "landmarks": (s.get("landmarks") or [])[:8],
-            "wikipedia": [
-                {"title": a.get("title"), "extract": (a.get("extract") or "")[:320]}
-                for a in (s.get("wikipedia") or [])[:3]
-            ],
-            "web_intel": [
-                {"title": w.get("title"), "snippet": (w.get("snippet") or "")[:220], "url": w.get("url")}
-                for w in (s.get("web_intel") or [])[:4]
-            ],
-            "vision_notes": [
-                {"source_type": vn.get("source_type"), "title": vn.get("title"), "observation": (vn.get("observation") or "")[:240]}
-                for vn in (s.get("vision_notes") or [])[:3]
-                if vn.get("verified")
-            ],
-            "photo_count": len(s.get("photos") or []),
-        })
+    compact_stops = _compact_stops_for_llm(doc.get("stops") or [], max_total_chars=11500)
 
     steering_list = [
         {"ts": sd.get("ts"), "instruction": sd.get("instruction")}
@@ -2370,6 +2420,7 @@ def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
         else ""
     )
 
+    evidence_json = json.dumps(compact_stops, ensure_ascii=False, separators=(",", ":"))
     prompt = (
         "You are an elite field correspondent and geospatial engineer writing an AitherNet / ShadowBroker "
         "Autonomous World Expedition Report inspired by documentary exploration of 'Impossible Places' "
@@ -2377,13 +2428,13 @@ def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
         "STRICT RULES:\n"
         "1. Use ONLY the verified live evidence provided below — NEVER invent measurements, names, or weather.\n"
         "2. Write with crisp, vivid, documentary storytelling — zero corporate fluff.\n"
-        "3. Explicitly highlight Human Engineering vs. Nature, incorporate any verified aither-vision satellite/camera observations, AND weave any real weather hold / return pass into the story.\n"
+        "3. Cover EVERY stop in the itinerary evenly (compare all stops when multi-stop!), highlight Human Engineering vs. Nature, incorporate any verified aither-vision satellite/camera observations, AND weave any real weather hold / return pass into the story.\n"
         "4. Return ONLY valid JSON matching this exact schema:\n"
         "{\n"
         '  "headline": "punchy documentary title",\n'
         '  "subtitle": "one-line field hook",\n'
         '  "field_verdict": "2-4 word uppercase verdict e.g. ENGINEERING MARVEL or WEATHER-TESTED DISPATCH",\n'
-        '  "executive_dispatch": "2 crisp paragraphs summarizing what the agent actually found",\n'
+        '  "executive_dispatch": "2 crisp paragraphs summarizing what the agent actually found across all stops",\n'
         '  "human_vs_nature": "1-2 paragraphs answering how human engineering confronts nature here",\n'
         '  "weather_story": "1 paragraph on real conditions and any Pass 2 weather adaptation",\n'
         '  "scores": {"overall_wonder": 0-100, "engineering_audacity": 0-100, "natural_drama": 0-100, "remoteness": 0-100, "live_activity": 0-100},\n'
@@ -2394,10 +2445,11 @@ def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
         f"EXPEDITION CONTEXT:\n"
         f"Title: {doc.get('title')}\n"
         f"Agent: {doc.get('agent_name')} ({doc.get('agent_persona')})\n"
+        f"Stops Count: {len(compact_stops)}\n"
         f"Focus: {doc.get('focus')}\n"
         f"Mission Brief: {doc.get('mission_brief')}\n\n"
         f"{steering_block}"
-        f"VERIFIED LIVE EVIDENCE:\n{json.dumps(compact_stops, ensure_ascii=False)[:4800]}"
+        f"VERIFIED LIVE EVIDENCE ({len(compact_stops)} STOP(S)):\n{evidence_json}"
     )
 
     try:
@@ -3543,10 +3595,10 @@ def cancel_expedition(expedition_id: str) -> dict[str, Any]:
 
 
 def _build_grounded_qa_context(doc: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """Build compact strictly-grounded evidence bundle and available citation labels for Q&A."""
+    """Build evenly-budgeted strictly-grounded evidence bundle preserving ALL stops and citation labels for Q&A."""
     citations: list[str] = []
-    stops_ctx: list[dict[str, Any]] = []
-    for st in doc.get("stops") or []:
+    raw_stops = doc.get("stops") or []
+    for st in raw_stops:
         w = st.get("weather") or {}
         if w.get("available"):
             citations.append("Open-Meteo Live Weather")
@@ -3561,60 +3613,26 @@ def _build_grounded_qa_context(doc: dict[str, Any]) -> tuple[dict[str, Any], lis
             citations.append("AitherSearch Web Intel")
         if any(vn.get("verified") for vn in (st.get("vision_notes") or [])):
             citations.append("Aither-Vision AI (ESRI / Camera)")
-        stops_ctx.append({
-            "place": st.get("display_name") or st.get("query"),
-            "lat": st.get("lat"),
-            "lng": st.get("lng"),
-            "country": st.get("country"),
-            "elevation_m": st.get("elevation_m"),
-            "transit_km": st.get("transit_km"),
-            "pass_count": st.get("pass_count", 1),
-            "weather": {
-                "condition": w.get("condition"),
-                "temp_c": w.get("temp_c"),
-                "wind_kmh": w.get("wind_kmh"),
-                "cloud_cover_pct": w.get("cloud_cover_pct"),
-                "visibility_km": w.get("visibility_km"),
-                "weather_hold_triggered": w.get("weather_hold_triggered"),
-                "weather_hold_reason": w.get("weather_hold_reason"),
-            },
-            "sensor_counts": sensors.get("counts"),
-            "total_capacity_mw": sensors.get("total_capacity_mw"),
-            "nearest_cctv": (sensors.get("nearest_cctv") or [])[:4],
-            "nearest_flights": (sensors.get("nearest_flights") or [])[:4],
-            "landmarks": (st.get("landmarks") or [])[:10],
-            "wikipedia": [
-                {"title": a.get("title"), "extract": (a.get("extract") or "")[:360]}
-                for a in (st.get("wikipedia") or [])[:3]
-            ],
-            "web_intel": [
-                {"title": wi.get("title"), "snippet": (wi.get("snippet") or "")[:240], "url": wi.get("url")}
-                for wi in (st.get("web_intel") or [])[:6]
-            ],
-            "vision_notes": [
-                {"source_type": vn.get("source_type"), "title": vn.get("title"), "observation": vn.get("observation")}
-                for vn in (st.get("vision_notes") or [])[:4]
-            ],
-            "satellite_tile_url": (st.get("satellite") or {}).get("tile_url"),
-        })
 
+    stops_ctx = _compact_stops_for_llm(raw_stops, max_total_chars=10500)
     rep = doc.get("report") or {}
     bundle = {
         "expedition_id": doc.get("expedition_id"),
         "title": doc.get("title"),
         "status": doc.get("status"),
         "agent_name": doc.get("agent_name"),
-        "mission_brief": doc.get("mission_brief"),
+        "stop_count": len(stops_ctx),
+        "mission_brief": str(doc.get("mission_brief") or "")[:400],
         "report_summary": {
             "headline": rep.get("headline"),
             "field_verdict": rep.get("field_verdict"),
             "scores": rep.get("scores"),
-            "executive_dispatch": (rep.get("executive_dispatch") or "")[:900],
-            "human_vs_nature": (rep.get("human_vs_nature") or "")[:600],
-            "weather_story": (rep.get("weather_story") or "")[:500],
+            "executive_dispatch": (rep.get("executive_dispatch") or "")[:700],
+            "human_vs_nature": (rep.get("human_vs_nature") or "")[:450],
+            "weather_story": (rep.get("weather_story") or "")[:400],
         },
         "steering_directives": [
-            {"ts": sd.get("ts"), "instruction": sd.get("instruction")}
+            {"ts": sd.get("ts"), "instruction": str(sd.get("instruction") or "")[:240]}
             for sd in (doc.get("steering_directives") or [])[-5:]
         ],
         "stops": stops_ctx,
@@ -3638,14 +3656,15 @@ def ask_expedition(expedition_id: str, question: str) -> dict[str, Any]:
     answer_text = ""
     used_model = model
 
+    bundle_json = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
     prompt = (
         "You are the AitherNet World Expedition Field Analyst answering a follow-up question from a user.\n"
         "STRICT GROUNDING RULES:\n"
-        "1. Answer ONLY using the verified evidence in the JSON below.\n"
+        "1. Answer ONLY using the verified evidence in the JSON below (covering ALL stops in the stops array).\n"
         "2. Do NOT hallucinate measurements, dates, names, or facts not present in the evidence.\n"
         "3. If the collected evidence does not contain the answer, state plainly what is missing and cite what was collected.\n"
-        "4. Be concise (2-5 crisp sentences) and mention the supporting data source(s) (e.g., Open-Meteo, ShadowBroker Sensors, OSM Overpass, Aither-Vision, Wikipedia, AitherSearch).\n\n"
-        f"EXPEDITION EVIDENCE:\n{json.dumps(bundle, ensure_ascii=False)[:5600]}\n\n"
+        "4. Be concise (2-6 crisp sentences) and mention the supporting data source(s) (e.g., Open-Meteo, ShadowBroker Sensors, OSM Overpass, Aither-Vision, Wikipedia, AitherSearch).\n\n"
+        f"EXPEDITION EVIDENCE:\n{bundle_json}\n\n"
         f"USER QUESTION: {clean_q[:600]}"
     )
 

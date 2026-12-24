@@ -453,3 +453,57 @@ def test_visual_eyes_and_graceful_fallback(monkeypatch: pytest.MonkeyPatch) -> N
     assert len(notes2) == 1
     assert notes2[0]["verified"] is False
     assert notes2[0]["model"] == "fallback"
+
+
+def test_multistop_llm_budget_preserves_all_stops() -> None:
+    def _heavy_stop(name: str, lat: float, lng: float, flights: int) -> dict[str, Any]:
+        return {
+            "query": name,
+            "display_name": name,
+            "lat": lat,
+            "lng": lng,
+            "country": "Test",
+            "elevation_m": 25.0,
+            "weather": {"available": True, "condition": "Clear", "temp_c": 15.0, "wind_kmh": 10.0},
+            "sensors": {
+                "counts": {"commercial_flights": flights, "cctv": 20, "satellites": 8},
+                "total_capacity_mw": 500.0,
+                "nearest_cctv": [{"name": f"{name} Cam {i}", "dist_km": float(i), "url": "https://example.test/" + "x" * 220} for i in range(6)],
+                "nearest_flights": [{"callsign": f"FL{i}", "alt_ft": 30000, "dist_km": float(i)} for i in range(6)],
+            },
+            "landmarks": [{"name": f"{name} Tower {i}", "category": "tower", "dist_km": 0.2 * i} for i in range(12)],
+            "wikipedia": [{"title": f"{name} Wiki {i}", "extract": "W" * 500} for i in range(4)],
+            "web_intel": [{"title": f"{name} Intel {i}", "snippet": "S" * 350, "url": "https://example.test/i"} for i in range(6)],
+            "vision_notes": [{"source_type": "satellite", "title": f"{name} Sat {i}", "observation": "V" * 400, "verified": True} for i in range(3)],
+            "photos": [{"url": "https://example.test/p.jpg"}],
+        }
+
+    doc = {
+        "expedition_id": "exp-3stop-budget",
+        "title": "Metro Pulse: NYC -> London -> Tokyo",
+        "status": "completed",
+        "agent_name": "Full Recon Squad",
+        "mission_brief": "Compare all 3 global hubs.",
+        "stops": [
+            _heavy_stop("Times Square, New York", 40.758, -73.9855, 140),
+            _heavy_stop("Tower Bridge, London", 51.5055, -0.0754, 195),
+            _heavy_stop("Shibuya Crossing, Tokyo", 35.6595, 139.7004, 110),
+        ],
+        "report": {"headline": "3-Stop Metro Pulse", "field_verdict": "VERIFIED"},
+        "steering_directives": [],
+    }
+    compact = svc._compact_stops_for_llm(doc["stops"], max_total_chars=6000)
+    raw = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+    assert len(raw) <= 6000
+    assert len(compact) == 3
+    places = [s["place"] for s in compact]
+    assert "Times Square, New York" in places
+    assert "Tower Bridge, London" in places
+    assert "Shibuya Crossing, Tokyo" in places
+
+    bundle, cites = svc._build_grounded_qa_context(doc)
+    bundle_raw = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
+    parsed_bundle = json.loads(bundle_raw)
+    assert len(parsed_bundle["stops"]) == 3
+    assert [s["place"] for s in parsed_bundle["stops"]] == places
+    assert "Aither-Vision AI (ESRI / Camera)" in cites
