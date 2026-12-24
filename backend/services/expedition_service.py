@@ -1377,25 +1377,34 @@ def _synthesize_expedition_report(doc: dict[str, Any]) -> dict[str, Any]:
                 json={
                     "model": model,
                     "priority": "interactive",
-                    "temperature": 0.35,
-                    "max_tokens": 1100,
+                    "temperature": 0.3,
+                    "max_tokens": 2048,
+                    "response_format": {"type": "json_object"},
                     "chat_template_kwargs": {"enable_thinking": False},
                     "messages": [
-                        {"role": "system", "content": "Return strict JSON only. No markdown fences."},
+                        {
+                            "role": "system",
+                            "content": "Return a single valid RFC 8259 JSON object only. Escape all internal quotes and newlines cleanly. Keep each string concise (2-4 sentences).",
+                        },
                         {"role": "user", "content": prompt},
                     ],
                 },
             )
             if r.status_code == 200:
                 content = str(((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                # Strip accidental markdown fences
                 if content.startswith("```"):
                     content = re.sub(r"^```[a-zA-Z0-9]*\s*", "", content)
                     content = re.sub(r"\s*```$", "", content)
                 start = content.find("{")
                 end = content.rfind("}")
                 if start >= 0 and end > start:
-                    parsed = json.loads(content[start : end + 1])
+                    raw_json = content[start : end + 1]
+                    try:
+                        parsed = json.loads(raw_json, strict=False)
+                    except json.JSONDecodeError:
+                        # Clean trailing commas before } or ]
+                        cleaned_json = re.sub(r",\s*([}\]])", r"\1", raw_json)
+                        parsed = json.loads(cleaned_json, strict=False)
                     if isinstance(parsed, dict) and parsed.get("executive_dispatch"):
                         base = _deterministic_report_fallback(doc, engine_label=model)
                         merged = {**base, **parsed, "synthesis_model": model}
