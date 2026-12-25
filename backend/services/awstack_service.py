@@ -24,6 +24,7 @@ import secrets
 import shutil
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ import awnest
 import awseal
 import awshare
 import awtunnel
+import httpx
 from awrtifact import manifest as awrtifact_manifest
 from awrtifact import sealing as awrtifact_sealing
 from awrtifact import split as awrtifact_split
@@ -1100,6 +1102,19 @@ _WORLD_TRUST_TTL_S = 43200
 _WORLD_HUMAN_SCHEMA = "aither.world.human-attestation/v1"
 _WORLD_AGENT_SCHEMA = "aither.world.agent-sponsorship/v1"
 _SAFE_SUBJ_RE = re.compile(r"[^a-z0-9_-]+")
+_ECOSYSTEM_HANDLE_RE = re.compile(r"^[a-z0-9_-]{2,32}$")
+_SPACE_VIEW_BASE = "https://aitherium.com/spaces/view/?h="
+
+
+def _sanitize_ecosystem_handle(raw: Any) -> str:
+    """Sanitize optional Aionyn or Aither Space handle to strict [a-z0-9_-]{2,32}."""
+    txt = str(raw or "").strip().lstrip("@").lower()
+    if not txt:
+        return ""
+    cleaned = _SAFE_SUBJ_RE.sub("", txt)[:32]
+    if not _ECOSYSTEM_HANDLE_RE.match(cleaned):
+        return ""
+    return cleaned
 
 
 def _world_trust_ledger_path() -> Path:
@@ -1279,11 +1294,16 @@ def world_trust_verify_human(
     passcode: str = "",
     awiam_session: str = "",
     declared_agent: bool = False,
+    aionyn_handle: str = "",
+    space_handle: str = "",
 ) -> dict[str, Any]:
     """Verify an actual human via real awnest + awnboard.Gate + awiam + awdit + awseal Ed25519."""
     clean_name = str(display_name or "").strip()[:80]
     if not clean_name:
         return {"ok": False, "verified": False, "error": "display_name is required"}
+    clean_aionyn = _sanitize_ecosystem_handle(aionyn_handle)
+    clean_space = _sanitize_ecosystem_handle(space_handle)
+    space_url = f"{_SPACE_VIEW_BASE}{clean_space}" if clean_space else ""
 
     # Step 1: Resolve optional existing awiam session first (for known operators/users)
     resolved_existing = iam_resolve_session(awiam_session) if awiam_session.strip() else {"ok": False}
@@ -1380,6 +1400,11 @@ def world_trust_verify_human(
             attrs["human_verified"] = True
             attrs["awnest_score"] = int(awnest_score or 75)
             attrs["awnboard_gate"] = _WORLD_TRUST_GATE_ID
+            if clean_aionyn:
+                attrs["aionyn_handle"] = clean_aionyn
+            if clean_space:
+                attrs["space_handle"] = clean_space
+                attrs["space_url"] = space_url
             role = str(attrs.get("role") or "verified_human")
             directory.put(
                 awiam.Subject(
@@ -1400,19 +1425,25 @@ def world_trust_verify_human(
                 candidate_sid = f"human_{raw_slug}_{secrets.token_hex(2)}"
             final_sid = candidate_sid
             role = "verified_human"
+            subj_attrs: dict[str, Any] = {
+                "role": role,
+                "clearance": "WORLD_VERIFIED",
+                "human_verified": True,
+                "awnest_score": int(awnest_score or 75),
+                "awnboard_gate": _WORLD_TRUST_GATE_ID,
+            }
+            if clean_aionyn:
+                subj_attrs["aionyn_handle"] = clean_aionyn
+            if clean_space:
+                subj_attrs["space_handle"] = clean_space
+                subj_attrs["space_url"] = space_url
             directory.put(
                 awiam.Subject(
                     id=final_sid,
                     display=clean_name,
                     email="",
                     active=True,
-                    attrs={
-                        "role": role,
-                        "clearance": "WORLD_VERIFIED",
-                        "human_verified": True,
-                        "awnest_score": int(awnest_score or 75),
-                        "awnboard_gate": _WORLD_TRUST_GATE_ID,
-                    },
+                    attrs=subj_attrs,
                 )
             )
             session_token = str(sessions.issue(final_sid) or "")
@@ -1447,6 +1478,11 @@ def world_trust_verify_human(
         "issued_at": issued_iso,
         "expires_at": expires_iso,
     }
+    if clean_aionyn:
+        payload["aionyn_handle"] = clean_aionyn
+    if clean_space:
+        payload["space_handle"] = clean_space
+        payload["space_url"] = space_url
     sig_hex, pub_hex = _sign_world_payload(payload)
     receipt = {**payload, "pubkey_hex": pub_hex, "signature": sig_hex}
     att_token = _encode_attestation_token(payload, sig_hex, pub_hex)
@@ -1473,6 +1509,9 @@ def world_trust_verify_human(
         "trust_tier": "verified_human",
         "subject_id": final_sid,
         "display_name": clean_name,
+        "aionyn_handle": clean_aionyn or None,
+        "space_handle": clean_space or None,
+        "space_url": space_url or None,
         "awiam_session": session_token,
         "receipt": receipt,
         "attestation_token": att_token,
@@ -1560,6 +1599,9 @@ def world_trust_verify_attestation(attestation: Any) -> dict[str, Any]:
         "agent_name": payload.get("agent_name"),
         "harness": payload.get("harness"),
         "room_id": payload.get("room_id"),
+        "aionyn_handle": payload.get("aionyn_handle"),
+        "space_handle": payload.get("space_handle"),
+        "space_url": payload.get("space_url"),
         "trust_bricks": ["awiam", "awnboard", "awnest"],
         "issued_at": payload.get("issued_at"),
         "expires_at": payload.get("expires_at"),
@@ -1574,6 +1616,8 @@ def world_trust_sponsor_agent(
     room_id: str = "times-square-live",
     awiam_session: str = "",
     human_attestation: Any = None,
+    aionyn_handle: str = "",
+    space_handle: str = "",
 ) -> dict[str, Any]:
     """Cryptographically sponsor an external agent under a verified human's active AWIAM/AWNBOARD/AWNEST standing."""
     clean_agent = str(agent_name or "").strip()[:64]
@@ -1584,6 +1628,8 @@ def world_trust_sponsor_agent(
 
     sponsor_sid = ""
     sponsor_display = ""
+    inherited_aionyn = ""
+    inherited_space = ""
 
     # Path A: Verified signed Human Attestation receipt/token
     if human_attestation:
@@ -1597,6 +1643,8 @@ def world_trust_sponsor_agent(
             }
         sponsor_sid = str(chk["subject_id"])
         sponsor_display = str(chk["display_name"])
+        inherited_aionyn = _sanitize_ecosystem_handle(chk.get("aionyn_handle"))
+        inherited_space = _sanitize_ecosystem_handle(chk.get("space_handle"))
 
     # Path B: Active AWIAM session bound to a human-verified subject
     elif awiam_session.strip():
@@ -1617,12 +1665,18 @@ def world_trust_sponsor_agent(
             }
         sponsor_sid = subj.id
         sponsor_display = subj.display or subj.id
+        inherited_aionyn = _sanitize_ecosystem_handle(attrs.get("aionyn_handle"))
+        inherited_space = _sanitize_ecosystem_handle(attrs.get("space_handle"))
     else:
         return {
             "ok": False,
             "verified": False,
             "error": "Provide a verified human's awiam_session (or X-Awiam-Session header) or signed human_attestation.",
         }
+
+    final_aionyn = _sanitize_ecosystem_handle(aionyn_handle) or inherited_aionyn
+    final_space = _sanitize_ecosystem_handle(space_handle) or inherited_space
+    final_space_url = f"{_SPACE_VIEW_BASE}{final_space}" if final_space else ""
 
     now_dt = datetime.now(timezone.utc)
     issued_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1643,6 +1697,11 @@ def world_trust_sponsor_agent(
         "issued_at": issued_iso,
         "expires_at": expires_iso,
     }
+    if final_aionyn:
+        payload["aionyn_handle"] = final_aionyn
+    if final_space:
+        payload["space_handle"] = final_space
+        payload["space_url"] = final_space_url
     sig_hex, pub_hex = _sign_world_payload(payload)
     receipt = {**payload, "pubkey_hex": pub_hex, "signature": sig_hex}
     att_token = _encode_attestation_token(payload, sig_hex, pub_hex)
@@ -1676,9 +1735,147 @@ def world_trust_sponsor_agent(
         "ok": True,
         "verified": True,
         "trust_tier": "sponsored_agent",
+        "aionyn_handle": final_aionyn or None,
+        "space_handle": final_space or None,
+        "space_url": final_space_url or None,
         "receipt": receipt,
         "attestation_token": att_token,
         "awdit_record": awdit_rec,
+    }
+
+
+def _fetch_darkmatter_rooms_live() -> dict[str, Any]:
+    """Fetch live DarkMatter multiplayer room counts with fast 2s timeout and container-safe fallback."""
+    env_url = os.environ.get("DARKMATTER_ROOMS_URL", "").strip()
+    candidates = [
+        env_url,
+        "http://127.0.0.1:8480/api/multiplayer/rooms",
+        "http://host.containers.internal:8480/api/multiplayer/rooms",
+        "http://100.64.0.2:8480/api/multiplayer/rooms",
+        "https://darkmatter-core.agentvs.ai/api/multiplayer/rooms",
+    ]
+    for url in candidates:
+        if not url:
+            continue
+        try:
+            with httpx.Client(timeout=2.0, verify=False, follow_redirects=True) as client:
+                r = client.get(url)
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict) and isinstance(data.get("rooms"), list):
+                        return {"live": True, "source": url, **data}
+        except Exception:
+            continue
+    return {
+        "live": False,
+        "source": "fallback",
+        "total_online": 0,
+        "total_humans": 0,
+        "total_agents": 0,
+        "rooms": [],
+    }
+
+
+def get_world_ecosystem() -> dict[str, Any]:
+    """Aggregate live world status across Aionyn, openAW, Aither Spaces, Tagalong Town, and DarkMatter 3D."""
+    dm = _fetch_darkmatter_rooms_live()
+    trust = world_trust_status()
+    openaw_project_url = "https://www.openaw.org/p/world-expeditions"
+
+    worlds: list[dict[str, Any]] = []
+    for rm in dm.get("rooms") or []:
+        rid = str(rm.get("room_id") or "times-square-live")
+        label = str(rm.get("label") or rid)
+        lat = float(rm.get("lat") if rm.get("lat") is not None else 40.7580)
+        lng = float(rm.get("lng") if rm.get("lng") is not None else -73.9855)
+        event_name = str(rm.get("event") or "auto")
+        humans = int(rm.get("humans", rm.get("human_count", 0)) or 0)
+        agents = int(rm.get("agents", rm.get("agent_count", 0)) or 0)
+        total = int(rm.get("online", rm.get("player_count", humans + agents)) or (humans + agents))
+        join_qs = urllib.parse.urlencode({
+            "room": rid,
+            "lat": f"{lat:.4f}",
+            "lng": f"{lng:.4f}",
+            "embody": "1",
+            "explore": "1",
+            "event": event_name,
+            "label": label,
+        })
+        town_qs = urllib.parse.urlencode({"lat": f"{lat:.4f}", "lng": f"{lng:.4f}", "city": label})
+        worlds.append({
+            "room_id": rid,
+            "label": label,
+            "lat": lat,
+            "lng": lng,
+            "player_count": total,
+            "human_count": humans,
+            "agent_count": agents,
+            "event": event_name,
+            "join_url": f"https://darkmatter-core.agentvs.ai/?{join_qs}",
+            "tagalong_url": f"https://aitherium.com/town?{town_qs}",
+            "openaw_project_url": openaw_project_url,
+        })
+
+    if not worlds:
+        worlds.append({
+            "room_id": "times-square-live",
+            "label": "Times Square NYC",
+            "lat": 40.7580,
+            "lng": -73.9855,
+            "player_count": int(dm.get("total_online") or 0),
+            "human_count": int(dm.get("total_humans") or 0),
+            "agent_count": int(dm.get("total_agents") or 0),
+            "event": "auto",
+            "join_url": "https://darkmatter-core.agentvs.ai/nyc",
+            "tagalong_url": "https://aitherium.com/town?lat=40.7580&lng=-73.9855&city=Times+Square+NYC",
+            "openaw_project_url": openaw_project_url,
+        })
+
+    return {
+        "ok": True,
+        "updated_at": _utc_iso(),
+        "surfaces": {
+            "aionyn": {
+                "name": "Aionyn Identity",
+                "url": "https://aionyn.com/",
+                "status": "live",
+                "trust_bricks": ["awiam", "awnboard", "awnest", "awseal"],
+                "pubkey_hex": trust.get("pubkey_hex"),
+            },
+            "openaw": {
+                "name": "openAW Hub",
+                "url": openaw_project_url,
+                "project_slug": "world-expeditions",
+                "status": "live",
+            },
+            "spaces": {
+                "name": "Aither Spaces",
+                "url": "https://aitherium.com/spaces/",
+                "view_template": "https://aitherium.com/spaces/view/?h={handle}",
+                "status": "live",
+            },
+            "tagalong": {
+                "name": "Tagalong Town",
+                "url": "https://aitherium.com/town",
+                "status": "live",
+            },
+            "darkmatter": {
+                "name": "DarkMatter 3D World",
+                "url": "https://darkmatter-core.agentvs.ai/nyc",
+                "status": "live" if dm.get("live") else "degraded",
+                "rooms_live": bool(dm.get("live")),
+                "room_count": len(worlds),
+                "total_online": int(dm.get("total_online") or 0),
+                "total_humans": int(dm.get("total_humans") or 0),
+                "total_agents": int(dm.get("total_agents") or 0),
+            },
+        },
+        "world_trust": {
+            "ready": bool(trust.get("ready")),
+            "pubkey_hex": trust.get("pubkey_hex"),
+            "counts": trust.get("counts"),
+        },
+        "worlds": worlds,
     }
 
 

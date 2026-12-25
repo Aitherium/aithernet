@@ -50,6 +50,7 @@ from services.expedition_service import (
     get_world_chunk,
     list_expeditions,
     promote_expedition_to_dossier,
+    publish_expedition_to_openaw,
     steer_expedition,
     subscribe_expedition,
     trigger_return_pass,
@@ -115,6 +116,12 @@ class ExpeditionSteerRequest(BaseModel):
 
 class ExpeditionAskRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=600)
+
+
+class ExpeditionPublishOpenAWRequest(BaseModel):
+    project_slug: str = Field(default="world-expeditions", max_length=64)
+    channel: str = Field(default="expeditions", max_length=48)
+    openaw_token: str = Field(default="", max_length=256)
 
 
 async def _require_public_ask_or_operator(request: Request) -> None:
@@ -388,6 +395,31 @@ async def expedition_ask(request: Request, expedition_id: str, body: ExpeditionA
         res = await asyncio.to_thread(ask_expedition, expedition_id, body.question)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail="Expedition not found")
+    return res
+
+
+@router.post("/{expedition_id}/publish-openaw", dependencies=[Depends(_require_public_ask_or_operator)])
+@limiter.limit("15/minute")
+async def expedition_publish_openaw(
+    request: Request,
+    expedition_id: str,
+    body: ExpeditionPublishOpenAWRequest = ExpeditionPublishOpenAWRequest(),
+) -> dict[str, Any]:
+    """Publish (with oaw_pat_ token) or stage a verified expedition report for openaw.org."""
+    tok = (body.openaw_token or request.headers.get("x-openaw-token") or "").strip()
+    if not tok:
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer oaw_pat_"):
+            tok = auth_hdr[7:].strip()
+    res = await asyncio.to_thread(
+        publish_expedition_to_openaw,
+        expedition_id,
+        project_slug=body.project_slug,
+        channel=body.channel,
+        openaw_token=tok,
+    )
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail="Expedition not found")
     return res

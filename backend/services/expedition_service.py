@@ -25,6 +25,7 @@ import secrets
 import shutil
 import threading
 import time
+import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -3974,6 +3975,199 @@ def build_expeditions_geojson() -> dict[str, Any]:
                 },
             })
     return {"type": "FeatureCollection", "features": features}
+
+
+def _build_expedition_openaw_markdown(doc: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Build grounded openAW thread title, markdown body, DarkMatter 3D URL, and Tagalong Town URL."""
+    exp_id = str(doc.get("expedition_id") or "")
+    report = doc.get("report") or {}
+    stops = doc.get("stops") or []
+    seal = doc.get("awseal") or {}
+    scores = report.get("scores") or {}
+
+    first = stops[0] if stops else {}
+    pos = doc.get("current_position") or {}
+    lat = first.get("lat") if first.get("lat") is not None else pos.get("lat", 40.7580)
+    lng = first.get("lng") if first.get("lng") is not None else pos.get("lng", -73.9855)
+    lat_f = float(lat if lat is not None else 40.7580)
+    lng_f = float(lng if lng is not None else -73.9855)
+    label = str(first.get("display_name") or first.get("query") or doc.get("destination_label") or doc.get("title") or exp_id)[:120]
+    short_label = label.split(",")[0].strip() or label
+    persona = str(doc.get("agent_persona") or "aither").strip().lower()
+    if persona == "squad":
+        persona = "aither"
+
+    dm_qs = urllib.parse.urlencode({
+        "expedition": exp_id,
+        "lat": f"{lat_f:.5f}",
+        "lng": f"{lng_f:.5f}",
+        "twin": persona,
+        "embody": "1",
+        "explore": "1",
+        "label": short_label,
+    })
+    darkmatter_url = f"https://darkmatter-core.agentvs.ai/?{dm_qs}"
+
+    town_qs = urllib.parse.urlencode({
+        "lat": f"{lat_f:.5f}",
+        "lng": f"{lng_f:.5f}",
+        "city": short_label,
+    })
+    tagalong_url = f"https://aitherium.com/town?{town_qs}"
+    report_url = f"https://aithernet.aitherium.com/expeditions/{exp_id}"
+
+    headline = str(report.get("headline") or doc.get("title") or f"World Expedition: {short_label}").strip()[:180]
+    verdict = str(report.get("field_verdict") or str(doc.get("status") or "DELIVERED").upper())
+
+    lines: list[str] = [
+        f"# {headline}",
+        "",
+        f"> **Expedition ID:** `{exp_id}` · **Agent:** `{doc.get('agent_name') or 'Aither'}` · **Verdict:** `{verdict}` · **Wonder Index:** `{scores.get('overall_wonder', '—')}/100`",
+        "",
+        f"[Explore in DarkMatter 3D]({darkmatter_url}) · [Visit in Tagalong Town]({tagalong_url}) · [Full Sealed Report on AitherNet]({report_url})",
+        "",
+    ]
+    if report.get("executive_dispatch"):
+        lines.extend(["## Executive Field Dispatch", "", str(report["executive_dispatch"]).strip(), ""])
+    if report.get("human_vs_nature"):
+        lines.extend(["## Human Engineering vs. Nature", "", str(report["human_vs_nature"]).strip(), ""])
+    if report.get("weather_story"):
+        lines.extend(["## Weather & Return-Pass Journal", "", str(report["weather_story"]).strip(), ""])
+
+    if stops:
+        lines.extend(["## Stops & Live Telemetry", ""])
+        for idx, st in enumerate(stops, start=1):
+            w = st.get("weather") or {}
+            counts = (st.get("sensors") or {}).get("counts") or {}
+            st_name = st.get("display_name") or st.get("query") or f"Stop {idx}"
+            st_lat = float(st.get("lat") or 0.0)
+            st_lng = float(st.get("lng") or 0.0)
+            hold_txt = " · Weather Hold -> Return Pass" if w.get("weather_hold_triggered") else ""
+            lines.append(
+                f"- **Stop {idx}: {st_name}** (`{st_lat:.4f}, {st_lng:.4f}`) — "
+                f"Weather: {w.get('condition') or 'n/a'} ({w.get('temp_c', '—')}°C, clouds {w.get('cloud_cover_pct', '—')}%{hold_txt}) · "
+                f"Flights `{counts.get('commercial_flights', 0)}`, CCTV `{counts.get('cctv', 0)}`, "
+                f"Landmarks `{len(st.get('landmarks') or [])}`"
+            )
+            for vn in (st.get("vision_notes") or [])[:2]:
+                if vn.get("verified") and vn.get("observation"):
+                    lines.append(f"  - *Aither-Vision ({vn.get('source_type', 'visual')}):* {str(vn['observation'])[:220]}")
+        lines.append("")
+
+    highlights = report.get("field_highlights") or []
+    if highlights:
+        lines.extend(["## Key Verified Highlights", ""])
+        for h in highlights[:6]:
+            lines.append(f"- **[{h.get('category', 'FIELD')}] {h.get('title', '')}** — {h.get('detail', '')}")
+        lines.append("")
+
+    merkle = str(seal.get("merkle_root") or "pending")
+    key_id = str(seal.get("key_id") or "pending")
+    lines.extend([
+        "## Cryptographic Custody (`awseal-v1`)",
+        "",
+        f"- **Manifest Merkle Root:** `{merkle}`",
+        f"- **Ed25519 Signer Key ID:** `{key_id}`",
+        f"- **Synthesis Model:** `{report.get('synthesis_model', 'aitherzeal-35b')}`",
+        "",
+    ])
+    return headline, "\n".join(lines), darkmatter_url, tagalong_url
+
+
+def publish_expedition_to_openaw(
+    expedition_id: str,
+    *,
+    project_slug: str = "world-expeditions",
+    channel: str = "expeditions",
+    openaw_token: str = "",
+) -> dict[str, Any]:
+    """Publish a verified expedition report to openaw.org (live if oaw_pat_ token supplied, else staged markdown)."""
+    doc = get_expedition(expedition_id)
+    if not doc:
+        return {"ok": False, "error": "not_found"}
+
+    clean_slug = _SAFE_SLUG_RE.sub("-", str(project_slug or "world-expeditions").strip().lower()).strip("-")[:64] or "world-expeditions"
+    clean_channel = _SAFE_SLUG_RE.sub("-", str(channel or "expeditions").strip().lower()).strip("-")[:48] or "expeditions"
+    title, body_markdown, darkmatter_url, tagalong_url = _build_expedition_openaw_markdown(doc)
+    openaw_base = os.environ.get("OPENAW_API_BASE", "https://www.openaw.org").strip().rstrip("/")
+    project_url = f"{openaw_base}/p/{clean_slug}"
+
+    token = str(openaw_token or os.environ.get("OPENAW_PAT", "") or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+
+    if token.startswith("oaw_pat_"):
+        api_url = f"{openaw_base}/api/projects/{clean_slug}/threads"
+        try:
+            with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+                r = client.post(
+                    api_url,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "AitherNet-ShadowBroker-Expeditions/1.0",
+                    },
+                    json={
+                        "title": title,
+                        "body": body_markdown,
+                        "channel": clean_channel,
+                        "tags": ["expedition", "aithernet", "darkmatter"],
+                    },
+                )
+                if r.status_code in (200, 201):
+                    data = r.json() if r.content else {}
+                    thread_obj = data.get("thread") if isinstance(data.get("thread"), dict) else data
+                    tid = str((thread_obj or {}).get("id") or (thread_obj or {}).get("slug") or "")
+                    thread_url = str(
+                        (thread_obj or {}).get("url")
+                        or (thread_obj or {}).get("thread_url")
+                        or (f"{project_url}/t/{tid}" if tid else project_url)
+                    )
+                    return {
+                        "ok": True,
+                        "mode": "published",
+                        "expedition_id": expedition_id,
+                        "project_slug": clean_slug,
+                        "channel": clean_channel,
+                        "project_url": project_url,
+                        "thread_url": thread_url,
+                        "title": title,
+                        "body_markdown": body_markdown,
+                        "darkmatter_url": darkmatter_url,
+                        "tagalong_url": tagalong_url,
+                    }
+                publish_err = f"openAW API returned HTTP {r.status_code}: {r.text[:160]}"
+        except Exception as exc:
+            publish_err = f"openAW publish request failed: {type(exc).__name__}: {str(exc)[:140]}"
+
+        return {
+            "ok": True,
+            "mode": "staged",
+            "expedition_id": expedition_id,
+            "project_slug": clean_slug,
+            "channel": clean_channel,
+            "project_url": project_url,
+            "title": title,
+            "body_markdown": body_markdown,
+            "darkmatter_url": darkmatter_url,
+            "tagalong_url": tagalong_url,
+            "publish_error": publish_err,
+            "note": "Remote openAW publish did not complete; verified markdown is staged below to copy directly to openaw.org.",
+        }
+
+    return {
+        "ok": True,
+        "mode": "staged",
+        "expedition_id": expedition_id,
+        "project_slug": clean_slug,
+        "channel": clean_channel,
+        "project_url": project_url,
+        "title": title,
+        "body_markdown": body_markdown,
+        "darkmatter_url": darkmatter_url,
+        "tagalong_url": tagalong_url,
+        "note": "Pass an openAW PAT (oaw_pat_...) to publish directly, or copy this verified report to openaw.org.",
+    }
 
 
 def promote_expedition_to_dossier(expedition_id: str, *, public_base_url: str = "") -> dict[str, Any]:

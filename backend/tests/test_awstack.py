@@ -363,3 +363,85 @@ def test_world_trust_human_verification_agent_sponsorship_and_revocation() -> No
         human_attestation=hum["attestation_token"],
     )
     assert sp_blocked["ok"] is False
+
+
+def test_world_trust_aionyn_space_claims_and_world_ecosystem(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Human verification with Aionyn + Aither Space claims embedded inside signed Ed25519 receipt
+    ch = aw.awnest_create_challenge("Bob")
+    hum = aw.world_trust_verify_human(
+        display_name="Bob",
+        challenge_id=ch["challenge_id"],
+        answers={
+            c["id"]: f"I remember visiting Times Square in winter and noticing {c['category']} along Broadway."
+            for c in ch["challenges"]
+        },
+        aionyn_handle="@Bob_NYC!",
+        space_handle="aither_space",
+    )
+    assert hum["ok"] is True
+    assert hum["aionyn_handle"] == "bob_nyc"
+    assert hum["space_handle"] == "aither_space"
+    assert hum["space_url"] == "https://aitherium.com/spaces/view/?h=aither_space"
+    assert hum["receipt"]["aionyn_handle"] == "bob_nyc"
+    assert hum["receipt"]["space_url"] == "https://aitherium.com/spaces/view/?h=aither_space"
+
+    v_h = aw.world_trust_verify_attestation(hum["attestation_token"])
+    assert v_h["valid"] is True
+    assert v_h["aionyn_handle"] == "bob_nyc"
+    assert v_h["space_handle"] == "aither_space"
+    assert v_h["space_url"] == "https://aitherium.com/spaces/view/?h=aither_space"
+
+    # 2. Sponsored agent inherits human's Aionyn/Space claims (and can override space_handle)
+    sp = aw.world_trust_sponsor_agent(
+        agent_name="SpaceScout",
+        harness="openclaw",
+        room_id="times-square-live",
+        human_attestation=hum["attestation_token"],
+        space_handle="scout_space",
+    )
+    assert sp["ok"] is True
+    assert sp["receipt"]["aionyn_handle"] == "bob_nyc"
+    assert sp["receipt"]["space_handle"] == "scout_space"
+    assert sp["receipt"]["space_url"] == "https://aitherium.com/spaces/view/?h=scout_space"
+    v_s = aw.world_trust_verify_attestation(sp["attestation_token"])
+    assert v_s["valid"] is True
+    assert v_s["aionyn_handle"] == "bob_nyc"
+    assert v_s["space_url"] == "https://aitherium.com/spaces/view/?h=scout_space"
+
+    # 3. Aggregated world-ecosystem endpoint with mocked live DarkMatter rooms
+    monkeypatch.setattr(
+        aw,
+        "_fetch_darkmatter_rooms_live",
+        lambda: {
+            "live": True,
+            "source": "mock",
+            "total_online": 6,
+            "total_humans": 2,
+            "total_agents": 4,
+            "rooms": [
+                {
+                    "room_id": "times-square-live",
+                    "label": "Times Square NYC",
+                    "lat": 40.758,
+                    "lng": -73.9855,
+                    "event": "christmas_eve",
+                    "online": 6,
+                    "humans": 2,
+                    "agents": 4,
+                }
+            ],
+        },
+    )
+    eco = aw.get_world_ecosystem()
+    assert eco["ok"] is True
+    assert set(eco["surfaces"].keys()) == {"aionyn", "openaw", "spaces", "tagalong", "darkmatter"}
+    assert eco["surfaces"]["darkmatter"]["total_online"] == 6
+    assert len(eco["worlds"]) == 1
+    w0 = eco["worlds"][0]
+    assert w0["room_id"] == "times-square-live"
+    assert w0["player_count"] == 6
+    assert w0["human_count"] == 2
+    assert w0["agent_count"] == 4
+    assert "darkmatter-core.agentvs.ai" in w0["join_url"]
+    assert "aitherium.com/town" in w0["tagalong_url"]
+    assert w0["openaw_project_url"] == "https://www.openaw.org/p/world-expeditions"

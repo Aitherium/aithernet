@@ -144,6 +144,8 @@ class WorldTrustVerifyHumanRequest(BaseModel):
     passcode: str = Field(default="", max_length=128)
     awiam_session: str = Field(default="", max_length=256)
     declared_agent: bool = Field(default=False)
+    aionyn_handle: str = Field(default="", max_length=40)
+    space_handle: str = Field(default="", max_length=40)
 
 
 class WorldTrustSponsorAgentRequest(BaseModel):
@@ -152,6 +154,8 @@ class WorldTrustSponsorAgentRequest(BaseModel):
     room_id: str = Field(default="times-square-live", max_length=64)
     awiam_session: str = Field(default="", max_length=256)
     human_attestation: Any = Field(default=None)
+    aionyn_handle: str = Field(default="", max_length=40)
+    space_handle: str = Field(default="", max_length=40)
 
 
 class WorldTrustVerifyAttestationRequest(BaseModel):
@@ -663,6 +667,13 @@ async def awtunnel_quick_down(request: Request) -> dict[str, Any]:
 # WORLD-TRUST Endpoints (AWIAM + AWNBOARD + AWNEST + AWSEAL + AWDIT)
 # ---------------------------------------------------------------------------
 
+@router.get("/world-ecosystem", dependencies=[Depends(require_public_read_or_local_operator)])
+@limiter.limit("60/minute")
+async def world_ecosystem_endpoint(request: Request) -> dict[str, Any]:
+    """Aggregated live ecosystem status across Aionyn, openAW, Aither Spaces, Tagalong Town & DarkMatter 3D."""
+    return await asyncio.to_thread(aw.get_world_ecosystem)
+
+
 @router.get("/world-trust/status", dependencies=[Depends(require_public_read_or_local_operator)])
 @limiter.limit("60/minute")
 async def world_trust_status_endpoint(request: Request) -> dict[str, Any]:
@@ -700,6 +711,8 @@ async def world_trust_verify_human_endpoint(
         passcode=body.passcode,
         awiam_session=sess,
         declared_agent=body.declared_agent,
+        aionyn_handle=body.aionyn_handle,
+        space_handle=body.space_handle,
     )
     if not res.get("ok"):
         raise HTTPException(status_code=403, detail=res)
@@ -724,6 +737,8 @@ async def world_trust_sponsor_agent_endpoint(
         room_id=body.room_id,
         awiam_session=sess,
         human_attestation=body.human_attestation,
+        aionyn_handle=body.aionyn_handle,
+        space_handle=body.space_handle,
     )
     if not res.get("ok"):
         raise HTTPException(status_code=403, detail=res)

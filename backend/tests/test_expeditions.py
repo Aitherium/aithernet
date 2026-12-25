@@ -512,3 +512,85 @@ def test_multistop_llm_budget_preserves_all_stops() -> None:
     assert len(parsed_bundle["stops"]) == 3
     assert [s["place"] for s in parsed_bundle["stops"]] == places
     assert "Aither-Vision AI (ESRI / Camera)" in cites
+
+
+def test_publish_expedition_to_openaw_staged_and_published(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHADOWBROKER_EXPEDITIONS_DIR", str(tmp_path / "exp"))
+    monkeypatch.delenv("OPENAW_PAT", raising=False)
+
+    exp_id = "exp-times-square-openaw"
+    doc: dict[str, Any] = {
+        "expedition_id": exp_id,
+        "title": "Times Square NYC — Holiday Field Report",
+        "destination_label": "Times Square, New York",
+        "agent_persona": "aither",
+        "agent_name": "Aither",
+        "status": "completed",
+        "stops": [
+            {
+                "query": "Times Square, New York",
+                "display_name": "Times Square, Manhattan, New York",
+                "lat": 40.7580,
+                "lng": -73.9855,
+                "weather": {"condition": "Light snow", "temp_c": -1.2, "cloud_cover_pct": 85},
+                "sensors": {"counts": {"commercial_flights": 42, "cctv": 19}},
+                "landmarks": [{"name": "One Times Square"}],
+                "vision_notes": [{"source_type": "satellite", "observation": "Bright neon intersection.", "verified": True}],
+            }
+        ],
+        "report": {
+            "headline": "Times Square Holiday Recon",
+            "field_verdict": "URBAN MARVEL",
+            "executive_dispatch": "Aither explored Times Square in live snowfall.",
+            "scores": {"overall_wonder": 95},
+            "field_highlights": [{"category": "URBAN", "title": "One Times Square", "detail": "Crystal ball mast illuminated."}],
+            "synthesis_model": "aitherzeal-35b",
+        },
+        "awseal": {"merkle_root": "deadbeef12345678", "key_id": "sb-testkey"},
+    }
+    svc._save_expedition_doc(doc)
+
+    # 1. Staged mode when no PAT is supplied
+    staged = svc.publish_expedition_to_openaw(exp_id, project_slug="world-expeditions", channel="expeditions")
+    assert staged["ok"] is True
+    assert staged["mode"] == "staged"
+    assert staged["project_url"] == "https://www.openaw.org/p/world-expeditions"
+    assert "darkmatter-core.agentvs.ai" in staged["body_markdown"]
+    assert "https://aitherium.com/town?lat=40.75800&lng=-73.98550" in staged["body_markdown"]
+    assert "deadbeef12345678" in staged["body_markdown"]
+
+    # 2. Published mode when oaw_pat_ token is supplied (mocked httpx.Client.post)
+    class _FakeResp:
+        status_code = 201
+        content = b'{"thread":{"id":"thr_999","url":"https://www.openaw.org/p/world-expeditions/t/thr_999"}}'
+        text = content.decode("utf-8")
+
+        def json(self) -> dict[str, Any]:
+            return {"thread": {"id": "thr_999", "url": "https://www.openaw.org/p/world-expeditions/t/thr_999"}}
+
+    class _FakeClient:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *a: Any) -> None:
+            return None
+
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _FakeResp:
+            assert url == "https://www.openaw.org/api/projects/world-expeditions/threads"
+            assert headers["Authorization"] == "Bearer oaw_pat_test123456"
+            assert json["channel"] == "expeditions"
+            return _FakeResp()
+
+    monkeypatch.setattr(svc.httpx, "Client", _FakeClient)
+    published = svc.publish_expedition_to_openaw(
+        exp_id,
+        project_slug="world-expeditions",
+        channel="expeditions",
+        openaw_token="oaw_pat_test123456",
+    )
+    assert published["ok"] is True
+    assert published["mode"] == "published"
+    assert published["thread_url"] == "https://www.openaw.org/p/world-expeditions/t/thr_999"
