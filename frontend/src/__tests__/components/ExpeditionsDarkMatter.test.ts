@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildAitherSpaceUrl,
   buildExpeditionDarkMatterUrl,
+  buildTagalongTownUrl,
   buildTimesSquareHolidayTarget,
   DARKMATTER_CORE_ORIGIN,
   extractWalkedPose,
   isNearTimesSquare,
   normalizeExpeditionTwin,
+  sanitizeSpaceHandle,
 } from '@/lib/expeditionDarkMatter';
 import {
   DARKMATTER_TOWN_ORIGIN,
@@ -249,6 +252,34 @@ describe('AitherNet Expeditions DarkMatter 3D integration & CSP', () => {
     });
     expect(postRes.status).toBe(200);
     expect((await postRes.json()).agent_id).toBe('ag-1');
+  });
+
+  it('sanitizes Aither Space handles and builds Space, Tagalong Town & space_handle DarkMatter URLs', () => {
+    expect(sanitizeSpaceHandle('@Aither_Space!')).toBe('aither_space');
+    expect(sanitizeSpaceHandle('x')).toBe('');
+    expect(buildAitherSpaceUrl('@Aither')).toBe('https://aitherium.com/spaces/view/?h=aither');
+
+    const townUrl = new URL(buildTagalongTownUrl(40.758, -73.9855, 'Times Square NYC'));
+    expect(townUrl.origin).toBe('https://aitherium.com');
+    expect(townUrl.pathname).toBe('/town');
+    expect(townUrl.searchParams.get('lat')).toBe('40.75800');
+    expect(townUrl.searchParams.get('lng')).toBe('-73.98550');
+    expect(townUrl.searchParams.get('city')).toBe('Times Square NYC');
+
+    const dmUrl = new URL(
+      buildExpeditionDarkMatterUrl(
+        {
+          ...buildTimesSquareHolidayTarget('christmas_eve', {
+            twin: 'aither',
+            spaceHandle: '@Aither',
+          }),
+          attestation: 'att-tok-123',
+        },
+        { embed: false },
+      ),
+    );
+    expect(dmUrl.searchParams.get('space_handle')).toBe('aither');
+    expect(dmUrl.searchParams.get('attestation')).toBe('att-tok-123');
   });
 
   it('emits https://aithernet.aitherium.com in sitemap.xml', async () => {

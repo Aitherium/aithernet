@@ -51,6 +51,7 @@ import DarkMatterPipPanel from '@/components/map/DarkMatterPipPanel';
 import ExpeditionsAgentPortalTab from '@/components/ExpeditionsAgentPortalTab';
 import {
   buildExpeditionDarkMatterUrl,
+  buildTagalongTownUrl,
   buildTimesSquareHolidayTarget,
   dispatchFollowExpedition,
   dispatchOpenExpeditionPip,
@@ -374,6 +375,19 @@ export function ExpeditionsWorkspace({
     useState<ExpeditionDarkMatterTarget | null>(null);
   const [mpSummary, setMpSummary] = useState<MultiplayerRoomsResponse | null>(null);
   const [tsInviteCopied, setTsInviteCopied] = useState(false);
+  const [openAwPanelOpen, setOpenAwPanelOpen] = useState(false);
+  const [openAwPat, setOpenAwPat] = useState('');
+  const [openAwBusy, setOpenAwBusy] = useState(false);
+  const [openAwResult, setOpenAwResult] = useState<{
+    mode?: 'published' | 'staged';
+    threadUrl?: string;
+    projectUrl?: string;
+    title?: string;
+    bodyMarkdown?: string;
+    note?: string;
+    error?: string;
+  } | null>(null);
+  const [openAwCopied, setOpenAwCopied] = useState(false);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -692,6 +706,50 @@ export function ExpeditionsWorkspace({
       notifyMapRefresh();
     } finally {
       setActionBusy(false);
+    }
+  };
+
+  const handlePublishExpeditionOpenAw = async (eid: string) => {
+    setOpenAwBusy(true);
+    setOpenAwResult(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const pat = openAwPat.trim();
+      if (pat) {
+        headers['X-OpenAW-Token'] = pat;
+      }
+      const res = await fetch(
+        `${API_BASE}/api/expeditions/${encodeURIComponent(eid)}/publish-openaw`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ project_slug: 'world-expeditions', channel: 'expeditions' }),
+        },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setOpenAwResult({
+          error: String(data?.detail || data?.error || `Publish failed (${res.status})`),
+        });
+        return;
+      }
+      setOpenAwResult({
+        mode: data?.mode === 'published' ? 'published' : 'staged',
+        threadUrl: typeof data?.thread_url === 'string' ? data.thread_url : undefined,
+        projectUrl:
+          typeof data?.project_url === 'string'
+            ? data.project_url
+            : 'https://www.openaw.org/p/world-expeditions',
+        title: typeof data?.title === 'string' ? data.title : undefined,
+        bodyMarkdown: typeof data?.body_markdown === 'string' ? data.body_markdown : undefined,
+        note: typeof data?.note === 'string' ? data.note : undefined,
+      });
+    } catch (err) {
+      setOpenAwResult({
+        error: err instanceof Error ? err.message : 'Publish to openAW failed',
+      });
+    } finally {
+      setOpenAwBusy(false);
     }
   };
 
@@ -1193,6 +1251,19 @@ export function ExpeditionsWorkspace({
                   <Video className="w-3.5 h-3.5 text-cyan-300" />
                   Inline 3D Body Cam
                 </button>
+                <a
+                  href={buildTagalongTownUrl(
+                    TIMES_SQUARE_COORDS.lat,
+                    TIMES_SQUARE_COORDS.lng,
+                    TIMES_SQUARE_COORDS.label,
+                  )}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="ts-tagalong-town-btn"
+                  className="inline-flex items-center gap-1.5 rounded border border-amber-400/55 bg-amber-500/12 px-3 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-amber-200 hover:bg-amber-500/24 transition-colors"
+                >
+                  Tagalong Town ↗
+                </a>
                 <button
                   type="button"
                   data-testid="ts-connect-your-agent-btn"
@@ -1577,6 +1648,19 @@ export function ExpeditionsWorkspace({
                           >
                             <Sparkles className="w-3 h-3 text-violet-300" /> Inhabit Agent in 3D (DarkMatter)
                           </a>
+                          <a
+                            href={buildTagalongTownUrl(
+                              primaryDmTarget.lat,
+                              primaryDmTarget.lng,
+                              primaryDmTarget.label,
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            data-testid="mission-tagalong-town-btn"
+                            className="inline-flex items-center gap-1 rounded border border-amber-400/55 bg-amber-500/12 px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-amber-200 hover:bg-amber-500/24 transition-colors"
+                          >
+                            Tagalong Town ↗
+                          </a>
                           <button
                             type="button"
                             data-testid="mission-bodycam-pip-btn"
@@ -1920,6 +2004,25 @@ export function ExpeditionsWorkspace({
                       </a>
                       <button
                         type="button"
+                        data-testid="expedition-publish-openaw-btn"
+                        disabled={openAwBusy}
+                        onClick={() => {
+                          setOpenAwPanelOpen(true);
+                          if (!openAwResult) {
+                            void handlePublishExpeditionOpenAw(activeDoc.expedition_id);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded border border-violet-400/60 bg-violet-500/18 px-2.5 py-1.5 font-mono text-[10px] font-bold uppercase text-violet-100 hover:bg-violet-500/30 cursor-pointer"
+                      >
+                        {openAwBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        )}
+                        Publish to openAW
+                      </button>
+                      <button
+                        type="button"
                         disabled={actionBusy}
                         onClick={() => void handlePromoteDossier(activeDoc.expedition_id)}
                         className="inline-flex items-center gap-1.5 rounded border border-red-400/45 bg-red-500/12 px-2.5 py-1.5 font-mono text-[10px] font-bold uppercase text-red-200 hover:bg-red-500/22 cursor-pointer"
@@ -1933,6 +2036,113 @@ export function ExpeditionsWorkspace({
                         </span>
                       )}
                     </div>
+
+                    {/* Publish to openAW Inline Panel */}
+                    {openAwPanelOpen && (
+                      <div
+                        data-testid="expedition-openaw-panel"
+                        className="rounded-lg border border-violet-400/45 bg-[#0B0D18] p-3.5 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-violet-200">
+                            PUBLISH VERIFIED EXPEDITION TO OPENAW.ORG
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setOpenAwPanelOpen(false)}
+                            className="text-zinc-400 hover:text-white cursor-pointer"
+                            aria-label="Close openAW publish panel"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="password"
+                            data-testid="expedition-openaw-pat-input"
+                            value={openAwPat}
+                            onChange={(e) => setOpenAwPat(e.target.value)}
+                            placeholder="Optional openAW PAT (oaw_pat_...) for direct live post"
+                            className="flex-1 rounded border border-white/15 bg-[#07080B] px-2.5 py-1.5 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-violet-400/60 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={openAwBusy}
+                            onClick={() => void handlePublishExpeditionOpenAw(activeDoc.expedition_id)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded border border-violet-400/70 bg-violet-500/22 px-3 py-1.5 font-mono text-[10px] font-bold uppercase text-violet-100 hover:bg-violet-500/35 disabled:opacity-50 cursor-pointer"
+                          >
+                            {openAwBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                            {openAwPat.trim() ? 'Publish Live to openAW' : 'Stage Report for openAW'}
+                          </button>
+                        </div>
+                        {openAwResult?.error && (
+                          <div className="text-xs text-red-300">{openAwResult.error}</div>
+                        )}
+                        {openAwResult?.mode === 'published' && openAwResult.threadUrl && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-emerald-400/45 bg-emerald-950/25 px-3 py-2 text-xs text-emerald-200">
+                            <span>✓ Expedition thread published live on openAW!</span>
+                            <a
+                              href={openAwResult.threadUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-mono text-[10px] font-bold underline text-cyan-200"
+                            >
+                              View Thread on openaw.org ↗
+                            </a>
+                          </div>
+                        )}
+                        {openAwResult?.mode === 'staged' && (
+                          <div className="space-y-2 rounded border border-white/10 bg-[#07080B] p-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] text-zinc-300">
+                                {openAwResult.note ||
+                                  'Verified Markdown staged — copy and post directly to openAW World Expeditions.'}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    try {
+                                      void navigator.clipboard?.writeText(
+                                        openAwResult.bodyMarkdown || '',
+                                      );
+                                    } catch {
+                                      /* ignore */
+                                    }
+                                    setOpenAwCopied(true);
+                                    window.setTimeout(() => setOpenAwCopied(false), 2000);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-1 font-mono text-[10px] text-zinc-100 hover:bg-white/10 cursor-pointer"
+                                >
+                                  {openAwCopied ? (
+                                    <Check className="w-3 h-3 text-emerald-400" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  {openAwCopied ? 'Copied!' : 'Copy Markdown'}
+                                </button>
+                                <a
+                                  href={
+                                    openAwResult.projectUrl ||
+                                    'https://www.openaw.org/p/world-expeditions'
+                                  }
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 rounded border border-violet-400/60 bg-violet-500/20 px-2.5 py-1 font-mono text-[10px] font-bold text-violet-100 hover:bg-violet-500/32"
+                                >
+                                  Open openaw.org ↗
+                                </a>
+                              </div>
+                            </div>
+                            {openAwResult.bodyMarkdown && (
+                              <pre className="max-h-36 overflow-auto rounded bg-[#0C0E13] p-2 font-mono text-[10px] text-zinc-300 whitespace-pre-wrap">
+                                {openAwResult.bodyMarkdown}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {/* Spoken Dispatch Audio */}
                     {activeDoc.has_audio && (
@@ -2290,6 +2500,19 @@ export function ExpeditionsWorkspace({
                                 >
                                   <Sparkles className="w-3 h-3 text-violet-300" />
                                   Inhabit Agent in 3D (DarkMatter)
+                                </a>
+                                <a
+                                  href={buildTagalongTownUrl(
+                                    st.lat,
+                                    st.lng,
+                                    st.display_name || st.query,
+                                  )}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  data-testid={`stop-${idx}-tagalong-town-btn`}
+                                  className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/12 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-200 hover:bg-amber-500/24"
+                                >
+                                  Tagalong Town ↗
                                 </a>
                                 <button
                                   type="button"

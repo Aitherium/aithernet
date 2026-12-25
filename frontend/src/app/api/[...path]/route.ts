@@ -96,6 +96,7 @@ function isSensitiveProxyPath(pathSegments: string[]): boolean {
       sub === 'world-chunk' ||
       sub2 === 'world-chunk' ||
       sub2 === 'ask' ||
+      sub2 === 'publish-openaw' ||
       sub2 === 'stream' ||
       sub2 === 'report.md' ||
       sub2 === 'report.html' ||
@@ -109,6 +110,7 @@ function isSensitiveProxyPath(pathSegments: string[]): boolean {
     const isPublicAwstack =
       sub === 'status' ||
       sub === 'world-trust' ||
+      sub === 'world-ecosystem' ||
       (sub === 'seal' && sub2 === 'pubkey') ||
       sub === 'awnest' ||
       (sub === 'awnboard' && (sub2 === 'gate' || sub2 === 'admit')) ||

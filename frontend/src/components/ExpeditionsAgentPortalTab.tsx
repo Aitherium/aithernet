@@ -25,9 +25,11 @@ import {
 } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
 import {
+  buildAitherSpaceUrl,
   buildExpeditionDarkMatterUrl,
   buildTimesSquareHolidayTarget,
   normalizeExpeditionTwin,
+  sanitizeSpaceHandle,
   TIMES_SQUARE_COORDS,
   type ExpeditionDarkMatterTarget,
   type PlaygroundRulesResponse,
@@ -59,6 +61,8 @@ interface VerifiedHumanSession {
   display_name: string;
   awiam_session: string;
   attestation_token: string;
+  space_handle?: string;
+  aionyn_handle?: string;
   receipt?: {
     receipt_id?: string;
     signature?: string;
@@ -67,7 +71,19 @@ interface VerifiedHumanSession {
   };
 }
 
+interface OpenAwPublishState {
+  busy?: boolean;
+  mode?: 'published' | 'staged';
+  threadUrl?: string;
+  projectUrl?: string;
+  title?: string;
+  bodyMarkdown?: string;
+  note?: string;
+  error?: string;
+}
+
 const HUMAN_SESSION_STORAGE_KEY = 'aithernet:world-trust:human:v1';
+const SPACE_HANDLE_STORAGE_KEY = 'aithernet:world-trust:space_handle';
 
 const HARNESS_OPTIONS = [
   { id: 'claude-code', label: 'Claude Code' },
@@ -130,12 +146,17 @@ export default function ExpeditionsAgentPortalTab({
   const [trustStatus, setTrustStatus] = useState<WorldTrustStatus | null>(null);
   const [verifiedHuman, setVerifiedHuman] = useState<VerifiedHumanSession | null>(null);
   const [humanName, setHumanName] = useState('');
+  const [spaceHandle, setSpaceHandle] = useState('');
   const [challengeId, setChallengeId] = useState('');
   const [challenges, setChallenges] = useState<AwnestChallengeItem[]>([]);
   const [challengeAnswers, setChallengeAnswers] = useState<Record<string, string>>({});
   const [trustBusy, setTrustBusy] = useState(false);
   const [trustError, setTrustError] = useState('');
   const [trustNotice, setTrustNotice] = useState('');
+
+  // openAW publish state for delivered agent field reports
+  const [openAwPat, setOpenAwPat] = useState('');
+  const [reportPublishMap, setReportPublishMap] = useState<Record<string, OpenAwPublishState>>({});
 
   // Connect Your Agent wizard state
   const [agentName, setAgentName] = useState('');
@@ -160,21 +181,42 @@ export default function ExpeditionsAgentPortalTab({
   const [rulesData, setRulesData] = useState<PlaygroundRulesResponse | null>(null);
   const [loadingDirectory, setLoadingDirectory] = useState(false);
 
-  // Restore persisted verified human session from sessionStorage
+  // Restore persisted verified human session & Aither Space handle
   useEffect(() => {
     try {
+      const savedSpace = window.localStorage.getItem(SPACE_HANDLE_STORAGE_KEY);
+      if (savedSpace) {
+        setSpaceHandle(savedSpace);
+      }
       const raw = window.sessionStorage.getItem(HUMAN_SESSION_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as VerifiedHumanSession;
         if (parsed?.attestation_token && parsed?.display_name) {
           setVerifiedHuman(parsed);
           setOwnerLabel((prev) => prev || parsed.display_name);
+          if (parsed.space_handle && !savedSpace) {
+            setSpaceHandle(parsed.space_handle);
+          }
         }
       }
     } catch {
       /* ignore storage errors */
     }
   }, []);
+
+  const updateSpaceHandle = (val: string) => {
+    setSpaceHandle(val);
+    try {
+      const clean = sanitizeSpaceHandle(val);
+      if (clean) {
+        window.localStorage.setItem(SPACE_HANDLE_STORAGE_KEY, clean);
+      } else {
+        window.localStorage.removeItem(SPACE_HANDLE_STORAGE_KEY);
+      }
+    } catch {
+      /* ignore */
+    }
+  };
 
   const loadTrustStatus = useCallback(async () => {
     try {
@@ -284,6 +326,7 @@ export default function ExpeditionsAgentPortalTab({
     setTrustNotice('');
     try {
       const displayName = humanName.trim() || 'Verified Explorer';
+      const cleanSpace = sanitizeSpaceHandle(spaceHandle);
       const res = await fetch(`${API_BASE}/api/awstack/world-trust/verify-human`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -292,6 +335,7 @@ export default function ExpeditionsAgentPortalTab({
           challenge_id: challengeId,
           answers: challengeAnswers,
           declared_agent: false,
+          ...(cleanSpace ? { space_handle: cleanSpace, aionyn_handle: cleanSpace } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -311,6 +355,8 @@ export default function ExpeditionsAgentPortalTab({
         display_name: String(data.display_name || displayName),
         awiam_session: String(data.awiam_session || ''),
         attestation_token: String(data.attestation_token),
+        space_handle: cleanSpace || undefined,
+        aionyn_handle: cleanSpace || undefined,
         receipt: data.receipt,
       };
       setVerifiedHuman(nextSession);
@@ -354,6 +400,12 @@ export default function ExpeditionsAgentPortalTab({
           agent_name: targetAgentName,
           harness: targetHarness,
           room_id: targetRoom,
+          ...(sanitizeSpaceHandle(spaceHandle || verifiedHuman.space_handle)
+            ? {
+                space_handle: sanitizeSpaceHandle(spaceHandle || verifiedHuman.space_handle),
+                aionyn_handle: sanitizeSpaceHandle(spaceHandle || verifiedHuman.space_handle),
+              }
+            : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -378,6 +430,7 @@ export default function ExpeditionsAgentPortalTab({
       const targetRoom = room.trim() || 'times-square-live';
       const sponsorToken = await mintSponsorAttestation(cleanName, harness, targetRoom);
 
+      const cleanSpace = sanitizeSpaceHandle(spaceHandle || verifiedHuman?.space_handle);
       const res = await fetch(`${API_BASE}/api/multiplayer-portal/agents/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -391,6 +444,9 @@ export default function ExpeditionsAgentPortalTab({
           lat: TIMES_SQUARE_COORDS.lat,
           lng: TIMES_SQUARE_COORDS.lng,
           event: 'christmas_eve',
+          ...(cleanSpace
+            ? { space_handle: cleanSpace, space_url: buildAitherSpaceUrl(cleanSpace) }
+            : {}),
           ...(sponsorToken ? { attestation: sponsorToken } : {}),
         }),
       });
@@ -425,6 +481,7 @@ export default function ExpeditionsAgentPortalTab({
         agentName.trim() || `AitherScout-${Math.floor(100 + Math.random() * 899)}`;
       const sponsorToken = await mintSponsorAttestation(generatedName, 'local-aitherzeal', targetRoom);
 
+      const cleanSpace = sanitizeSpaceHandle(spaceHandle || verifiedHuman?.space_handle);
       const res = await fetch(`${API_BASE}/api/multiplayer-portal/agents/spawn-local`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -437,6 +494,9 @@ export default function ExpeditionsAgentPortalTab({
           lat: TIMES_SQUARE_COORDS.lat,
           lng: TIMES_SQUARE_COORDS.lng,
           event: 'christmas_eve',
+          ...(cleanSpace
+            ? { space_handle: cleanSpace, space_url: buildAitherSpaceUrl(cleanSpace) }
+            : {}),
           ...(sponsorToken ? { attestation: sponsorToken } : {}),
         }),
       });
@@ -479,6 +539,69 @@ export default function ExpeditionsAgentPortalTab({
         )
       : '';
 
+  const handlePublishReportOpenAw = async (rep: PortalReportItem) => {
+    const rid = rep.report_id;
+    setReportPublishMap((prev) => ({ ...prev, [rid]: { busy: true } }));
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const pat = openAwPat.trim();
+      if (pat) {
+        headers['X-OpenAW-Token'] = pat;
+      }
+      const res = await fetch(
+        `${API_BASE}/api/multiplayer-portal/report/${encodeURIComponent(rid)}/publish-openaw`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ project_slug: 'world-expeditions' }),
+        },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setReportPublishMap((prev) => ({
+          ...prev,
+          [rid]: {
+            busy: false,
+            mode: 'staged',
+            projectUrl: 'https://www.openaw.org/p/world-expeditions',
+            title: `${rep.agent_name || rep.agent_id} — Times Square Field Report`,
+            bodyMarkdown: rep.markdown || rep.summary,
+            note: String(data?.detail || data?.error || 'Staged locally — copy Markdown to openaw.org.'),
+          },
+        }));
+        return;
+      }
+      setReportPublishMap((prev) => ({
+        ...prev,
+        [rid]: {
+          busy: false,
+          mode: data?.mode === 'published' ? 'published' : 'staged',
+          threadUrl: typeof data?.thread_url === 'string' ? data.thread_url : undefined,
+          projectUrl:
+            typeof data?.project_url === 'string'
+              ? data.project_url
+              : 'https://www.openaw.org/p/world-expeditions',
+          title: typeof data?.title === 'string' ? data.title : undefined,
+          bodyMarkdown:
+            typeof data?.body_markdown === 'string'
+              ? data.body_markdown
+              : rep.markdown || rep.summary,
+          note: typeof data?.note === 'string' ? data.note : undefined,
+        },
+      }));
+    } catch (err) {
+      setReportPublishMap((prev) => ({
+        ...prev,
+        [rid]: {
+          busy: false,
+          error: err instanceof Error ? err.message : 'Publish failed',
+        },
+      }));
+    }
+  };
+
+  const activeSpaceHandle = sanitizeSpaceHandle(spaceHandle || verifiedHuman?.space_handle);
+
   const verifiedHuman3dUrl = verifiedHuman
     ? buildExpeditionDarkMatterUrl(
         {
@@ -486,6 +609,7 @@ export default function ExpeditionsAgentPortalTab({
             twin: 'aither',
             room: room.trim() || 'times-square-live',
             name: verifiedHuman.display_name,
+            spaceHandle: activeSpaceHandle || undefined,
           }),
           attestation: verifiedHuman.attestation_token,
         },
@@ -524,23 +648,35 @@ export default function ExpeditionsAgentPortalTab({
               <strong>SPONSORED AGENT ✓</strong>).
             </p>
           </div>
-          {verifiedHuman && (
-            <button
-              type="button"
-              onClick={() => {
-                setVerifiedHuman(null);
-                setTrustNotice('');
-                try {
-                  window.sessionStorage.removeItem(HUMAN_SESSION_STORAGE_KEY);
-                } catch {
-                  /* ignore */
-                }
-              }}
-              className="rounded border border-white/15 bg-white/5 px-2 py-1 font-mono text-[9.5px] text-zinc-400 hover:text-white cursor-pointer"
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <a
+              href="https://aionyn.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="aionyn-signin-link"
+              className="inline-flex items-center gap-1 rounded border border-cyan-400/55 bg-cyan-500/15 px-2.5 py-1 font-mono text-[9.5px] font-bold uppercase tracking-wider text-cyan-100 hover:bg-cyan-500/25 transition-colors"
+              title="Open Aionyn Sovereign Identity Portal"
             >
-              Sign Out
-            </button>
-          )}
+              Sign in with Aionyn ↗
+            </a>
+            {verifiedHuman && (
+              <button
+                type="button"
+                onClick={() => {
+                  setVerifiedHuman(null);
+                  setTrustNotice('');
+                  try {
+                    window.sessionStorage.removeItem(HUMAN_SESSION_STORAGE_KEY);
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+                className="rounded border border-white/15 bg-white/5 px-2 py-1 font-mono text-[9.5px] text-zinc-400 hover:text-white cursor-pointer"
+              >
+                Sign Out
+              </button>
+            )}
+          </div>
         </div>
 
         {trustError && (
@@ -589,6 +725,7 @@ export default function ExpeditionsAgentPortalTab({
                       twin: 'aither',
                       room: room.trim() || 'times-square-live',
                       name: verifiedHuman.display_name,
+                      spaceHandle: activeSpaceHandle || undefined,
                     }),
                     attestation: verifiedHuman.attestation_token,
                   })
@@ -598,6 +735,16 @@ export default function ExpeditionsAgentPortalTab({
                 <Video className="w-3.5 h-3.5" />
                 3D Body Cam (Verified)
               </button>
+              {activeSpaceHandle && (
+                <a
+                  href={buildAitherSpaceUrl(activeSpaceHandle)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded border border-violet-400/45 bg-violet-500/12 px-2.5 py-1.5 font-mono text-[10px] text-violet-200 hover:bg-violet-500/22"
+                >
+                  Aither Space @{activeSpaceHandle} ↗
+                </a>
+              )}
             </div>
             <p className="font-mono text-[10px] text-emerald-300/90">
               ✓ Auto-sponsorship active: minting an Agent Passport below will automatically sign a
@@ -606,14 +753,22 @@ export default function ExpeditionsAgentPortalTab({
           </div>
         ) : (
           <div className="space-y-2.5">
-            <div className="flex flex-col sm:flex-row gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <input
                 type="text"
                 data-testid="world-trust-human-name-input"
                 value={humanName}
                 onChange={(e) => setHumanName(e.target.value)}
                 placeholder="Your display name (e.g. Alex NYC)"
-                className="flex-1 rounded border border-white/15 bg-[#07080B] px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none"
+                className="rounded border border-white/15 bg-[#07080B] px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none"
+              />
+              <input
+                type="text"
+                data-testid="world-trust-space-handle-input"
+                value={spaceHandle}
+                onChange={(e) => updateSpaceHandle(e.target.value)}
+                placeholder="Aither Space Handle (opt, e.g. aither)"
+                className="rounded border border-white/15 bg-[#07080B] px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-cyan-400/60 focus:outline-none"
               />
               <button
                 type="button"
@@ -986,6 +1141,17 @@ export default function ExpeditionsAgentPortalTab({
                           owner: {ag.owner_label}
                         </span>
                       )}
+                      {(ag.space_handle || ag.space_url) && (
+                        <a
+                          href={ag.space_url || buildAitherSpaceUrl(ag.space_handle)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid={`crowd-agent-space-link-${ag.agent_id}`}
+                          className="inline-flex items-center gap-1 rounded border border-violet-400/45 bg-violet-500/12 px-1.5 py-0.5 font-mono text-[9px] text-violet-200 hover:bg-violet-500/25"
+                        >
+                          Space @{ag.space_handle || 'view'} ↗
+                        </a>
+                      )}
                       <span className="font-mono text-[9.5px] text-zinc-500">
                         {ag.room_id}
                       </span>
@@ -1046,12 +1212,21 @@ export default function ExpeditionsAgentPortalTab({
         data-testid="agent-delivered-reports"
         className="rounded-lg border border-white/10 bg-[#0C0E13] p-4 space-y-3"
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-amber-300" />
             <span className="font-mono text-[10px] font-bold tracking-[0.16em] uppercase text-white">
               DELIVERED AGENT FIELD REPORTS ({reports.length})
             </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="password"
+              value={openAwPat}
+              onChange={(e) => setOpenAwPat(e.target.value)}
+              placeholder="Optional oaw_pat_... for live openAW publish"
+              className="w-56 rounded border border-white/12 bg-[#07080B] px-2 py-1 font-mono text-[10px] text-zinc-200 placeholder:text-zinc-500 focus:border-violet-400/60 focus:outline-none"
+            />
           </div>
         </div>
 
@@ -1088,24 +1263,102 @@ export default function ExpeditionsAgentPortalTab({
                       </div>
                       <p className="text-xs text-zinc-200 leading-relaxed">{rep.summary}</p>
                     </div>
-                    {rep.markdown && (
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => setExpandedReportId(isOpen ? '' : rep.report_id)}
-                        className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-1 font-mono text-[9.5px] text-zinc-300 hover:text-white cursor-pointer"
+                        data-testid={`report-publish-openaw-btn-${rep.report_id}`}
+                        disabled={Boolean(reportPublishMap[rep.report_id]?.busy)}
+                        onClick={() => void handlePublishReportOpenAw(rep)}
+                        className="inline-flex items-center gap-1 rounded border border-violet-400/60 bg-violet-500/18 px-2 py-1 font-mono text-[9.5px] font-bold uppercase text-violet-100 hover:bg-violet-500/30 disabled:opacity-50 cursor-pointer"
                       >
-                        {isOpen ? (
-                          <>
-                            <ChevronUp className="w-3 h-3" /> Hide MD
-                          </>
+                        {reportPublishMap[rep.report_id]?.busy ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
                         ) : (
-                          <>
-                            <ChevronDown className="w-3 h-3" /> Full Report
-                          </>
+                          <ExternalLink className="w-3 h-3" />
                         )}
+                        Publish to openAW
                       </button>
-                    )}
+                      {rep.markdown && (
+                        <button
+                          type="button"
+                          onClick={() => setExpandedReportId(isOpen ? '' : rep.report_id)}
+                          className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-1 font-mono text-[9.5px] text-zinc-300 hover:text-white cursor-pointer"
+                        >
+                          {isOpen ? (
+                            <>
+                              <ChevronUp className="w-3 h-3" /> Hide MD
+                            </>
+                          ) : (
+                            <>
+                              <ChevronDown className="w-3 h-3" /> Full Report
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  {reportPublishMap[rep.report_id] && !reportPublishMap[rep.report_id].busy && (
+                    <div className="rounded border border-violet-400/40 bg-violet-950/20 p-2.5 space-y-1.5 text-[11px]">
+                      {reportPublishMap[rep.report_id].error ? (
+                        <div className="text-red-300">{reportPublishMap[rep.report_id].error}</div>
+                      ) : reportPublishMap[rep.report_id].mode === 'published' &&
+                        reportPublishMap[rep.report_id].threadUrl ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-emerald-200">
+                          <span>✓ Published live to openAW!</span>
+                          <a
+                            href={reportPublishMap[rep.report_id].threadUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-mono text-[10px] underline text-cyan-200"
+                          >
+                            Open Thread ↗
+                          </a>
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-violet-200 font-mono text-[10px]">
+                              {reportPublishMap[rep.report_id].note ||
+                                'Staged for openAW — copy Markdown and post to World Expeditions:'}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  copyText(
+                                    `openaw-${rep.report_id}`,
+                                    reportPublishMap[rep.report_id].bodyMarkdown ||
+                                      rep.markdown ||
+                                      rep.summary,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 font-mono text-[9.5px] text-zinc-100 hover:bg-white/10 cursor-pointer"
+                              >
+                                {copiedId === `openaw-${rep.report_id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                {copiedId === `openaw-${rep.report_id}` ? 'Copied!' : 'Copy Markdown'}
+                              </button>
+                              <a
+                                href={
+                                  reportPublishMap[rep.report_id].projectUrl ||
+                                  'https://www.openaw.org/p/world-expeditions'
+                                }
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded border border-violet-400/55 bg-violet-500/20 px-2 py-0.5 font-mono text-[9.5px] font-bold text-violet-100 hover:bg-violet-500/32"
+                              >
+                                openaw.org ↗
+                              </a>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap gap-1.5">
                     {(rep.landmarks_visited || []).map((lm, i) => (

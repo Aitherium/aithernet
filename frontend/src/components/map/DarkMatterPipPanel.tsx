@@ -24,6 +24,7 @@ import {
 import { buildHearth3DUrl, type HearthSpatialSummary } from '@/lib/aitherHearth';
 import {
   buildExpeditionDarkMatterUrl,
+  buildTagalongTownUrl,
   DARKMATTER_CORE_ORIGIN,
   dispatchExpeditionDmPose,
   extractWalkedPose,
@@ -502,6 +503,22 @@ export default function DarkMatterPipPanel({
               >
                 {viewMode === '1p' ? '1P POV' : '3P CAM'}
               </button>
+              {expedition && (
+                <a
+                  href={buildTagalongTownUrl(
+                    liveWalkPose?.lat ?? expedition.lat,
+                    liveWalkPose?.lng ?? expedition.lng,
+                    expedition.label,
+                  )}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="darkmatter-pip-tagalong"
+                  title="Visit this location in Tagalong Town"
+                  className="px-1.5 py-0.5 rounded border border-amber-400/45 bg-amber-500/12 text-[8.5px] font-bold uppercase text-amber-200 hover:bg-amber-500/25 transition-colors whitespace-nowrap"
+                >
+                  Town ↗
+                </a>
+              )}
             </>
           )}
           <a

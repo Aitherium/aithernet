@@ -34,6 +34,7 @@ export interface ExpeditionDarkMatterTarget {
   name?: string;
   follow?: string;
   attestation?: string;
+  spaceHandle?: string;
 }
 
 export type WorldTrustTier = 'verified_human' | 'sponsored_agent' | 'guest' | 'unverified_agent';
@@ -67,6 +68,9 @@ export interface PortalAgentItem {
   human_verified?: boolean;
   trust_bricks?: string[];
   sponsored_by?: string | null;
+  space_handle?: string | null;
+  space_url?: string | null;
+  aionyn_handle?: string | null;
   room_id: string;
   x?: number;
   z?: number;
@@ -189,6 +193,38 @@ export function isNearTimesSquare(lat: number, lng: number): boolean {
   return Math.hypot(dLat, dLng) <= 1600;
 }
 
+/** Sanitize an Aither Space or Aionyn handle to `[a-z0-9_-]{2,32}` (empty string if invalid). */
+export function sanitizeSpaceHandle(raw?: string | null): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 32);
+  return cleaned.length >= 2 ? cleaned : '';
+}
+
+/** Build the public Aither Space viewer URL for a sanitized handle. */
+export function buildAitherSpaceUrl(handle?: string | null): string {
+  const clean = sanitizeSpaceHandle(handle);
+  if (!clean) return 'https://aitherium.com/spaces/';
+  return `https://aitherium.com/spaces/view/?h=${encodeURIComponent(clean)}`;
+}
+
+/** Build a Tagalong Town deep link for any Earth coordinate. */
+export function buildTagalongTownUrl(lat: number, lng: number, label?: string): string {
+  const url = new URL('/town', 'https://aitherium.com');
+  if (Number.isFinite(lat) && Number.isFinite(lng)) {
+    url.searchParams.set('lat', lat.toFixed(5));
+    url.searchParams.set('lng', lng.toFixed(5));
+  }
+  const cleanLabel = String(label || '').trim();
+  if (cleanLabel) {
+    url.searchParams.set('city', cleanLabel.slice(0, 60));
+  }
+  return url.toString();
+}
+
 /** Build a ready-to-launch Times Square Christmas Eve / NYE DarkMatter target. */
 export function buildTimesSquareHolidayTarget(
   event: DarkMatterHolidayEvent = 'christmas_eve',
@@ -199,6 +235,7 @@ export function buildTimesSquareHolidayTarget(
     expeditionId?: string;
     room?: string;
     name?: string;
+    spaceHandle?: string;
   },
 ): ExpeditionDarkMatterTarget {
   return {
@@ -213,6 +250,7 @@ export function buildTimesSquareHolidayTarget(
     countdown: opts?.countdown,
     room: opts?.room || 'times-square-live',
     name: opts?.name,
+    spaceHandle: sanitizeSpaceHandle(opts?.spaceHandle) || undefined,
   };
 }
 
@@ -268,6 +306,10 @@ export function buildExpeditionDarkMatterUrl(
   }
   if (target.attestation) {
     url.searchParams.set('attestation', target.attestation);
+  }
+  const cleanSpace = sanitizeSpaceHandle(target.spaceHandle);
+  if (cleanSpace) {
+    url.searchParams.set('space_handle', cleanSpace);
   }
   if (opts?.returnOrigin) {
     url.searchParams.set('parent', opts.returnOrigin);

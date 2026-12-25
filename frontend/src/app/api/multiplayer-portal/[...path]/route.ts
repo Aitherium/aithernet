@@ -12,7 +12,13 @@ const NO_STORE_HEADERS = {
   Pragma: 'no-cache',
 };
 
-const FORWARD_REQUEST_HEADERS = ['authorization', 'x-agent-token', 'content-type', 'accept'];
+const FORWARD_REQUEST_HEADERS = [
+  'authorization',
+  'x-agent-token',
+  'x-openaw-token',
+  'content-type',
+  'accept',
+];
 
 async function proxyMultiplayerPortal(
   req: NextRequest,
