@@ -46,8 +46,10 @@ describe('AitherNet Expeditions DarkMatter 3D integration & CSP', () => {
     expect(pipUrl.searchParams.get('embed')).toBe('1');
   });
 
-  it('normalizes squad persona to valid DarkMatter VRM twin', () => {
+  it('normalizes squad persona to valid DarkMatter VRM twin and preserves canonical avatars incl. daedalus', () => {
     expect(normalizeExpeditionTwin('squad')).toBe('aither');
+    expect(normalizeExpeditionTwin('daedalus')).toBe('daedalus');
+    expect(normalizeExpeditionTwin('DAEDALUS')).toBe('daedalus');
     expect(normalizeExpeditionTwin('lyra')).toBe('lyra');
     expect(normalizeExpeditionTwin('IRIS')).toBe('iris');
   });

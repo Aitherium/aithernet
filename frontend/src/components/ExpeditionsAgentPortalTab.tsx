@@ -96,7 +96,8 @@ const HARNESS_OPTIONS = [
 ] as const;
 
 const AVATAR_OPTIONS = [
-  { id: 'aither', label: 'Aither (Cyan Explorer)' },
+  { id: 'aither', label: 'Aither V2 (Cyan Explorer)' },
+  { id: 'daedalus', label: 'Daedalus (Titanium-Bronze Winged)' },
   { id: 'lyra', label: 'Lyra (Violet Researcher)' },
   { id: 'atlas', label: 'Atlas (Amber Strategist)' },
   { id: 'hera', label: 'Hera (Rose Correspondent)' },

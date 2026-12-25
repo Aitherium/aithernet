@@ -254,7 +254,7 @@ export function buildTimesSquareHolidayTarget(
   };
 }
 
-const KNOWN_TWINS = new Set(['aither', 'lyra', 'atlas', 'hera', 'iris']);
+const KNOWN_TWINS = new Set(['aither', 'daedalus', 'lyra', 'atlas', 'hera', 'iris']);
 
 /** Normalize an expedition persona string to a valid DarkMatter VRM twin handle. */
 export function normalizeExpeditionTwin(persona?: string | null): string {
